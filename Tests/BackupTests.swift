@@ -19,6 +19,7 @@ import Foundation
         precondition(Kind.detect("../x.mov") == nil && Kind.detect("frame.RAF") == .photo)
         do { _ = try Destination(folder,source:root); fatalError("Recursive backup") } catch {}
         let dest = try Destination(target,source:root)
+        try await verifySpeedCheck(catalog, dest:dest, source:root)
         for pass in 0...1 {
             var created = 0, found = 0
             try await Backup(catalog:catalog,destination:dest,workers:4) { event in
@@ -97,5 +98,73 @@ import Foundation
         let files = try fm.contentsOfDirectory(atPath:target.path)
         precondition(!files.contains { $0.hasPrefix(".ipb-") || $0=="Test-0.mov" || $0=="Test-2.mov" })
         print("Worker cap, timeout, serial retry, short download, double callback, cancellation and partial cleanup passed")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifySpeedCheck(_ catalog: Catalog, dest: Destination, source: URL) async throws {
+        let fm = FileManager.default
+        let report = try await SpeedCheck.run(catalog, destination:dest) {}
+        guard case .measured(let n, _) = report.read, case .measured(let m, _) = report.write else {
+            fatalError("Expected two measurements: \(report)")
+        }
+        precondition(n == SpeedCheck.limit && m == n)
+        let remaining = try fm.contentsOfDirectory(atPath:dest.root.path)
+        precondition(remaining.isEmpty)
+        print("Measured \(n) bytes each way: read \(report.read.label), write \(report.write.label), scratch cleaned up")
+
+        let fast = SpeedSample.measured(bytes:2_000_000, seconds:0.2)
+        let slow = SpeedSample.measured(bytes:2_000_000, seconds:1)
+        let tiny = SpeedSample.measured(bytes:123, seconds:0.01)
+        precondition(!fast.slow && slow.slow && !tiny.slow && tiny.small)
+        precondition(SpeedReport(read:fast,write:slow).warning != nil)
+        precondition(SpeedReport(read:fast,write:fast).warning == nil)
+        let stalled = try await SpeedCheck.sample(timeout:.milliseconds(40)) { finish in
+            DispatchQueue.global().asyncAfter(deadline:.now()+0.1) { finish(fast) }
+        }
+        precondition(stalled == .timedOut)
+        let canceled = Task { try await SpeedCheck.sample { _ in } }
+        try await Task.sleep(for:.milliseconds(20))
+        canceled.cancel()
+        do { _ = try await canceled.value; fatalError("Ignored Stop") } catch is CancellationError {}
+
+        let model = Model()
+        model.catalog = catalog
+        model.source = Device(id:"test",name:"Test",icon:"folder",url:source)
+        let output = dest.root.deletingLastPathComponent().appendingPathComponent("Second")
+        try fm.createDirectory(at:output,withIntermediateDirectories:false)
+        model.output = output
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !condition() {
+                precondition(ContinuousClock.now < deadline, "Stuck at \(model.status)")
+                try await Task.sleep(for:.milliseconds(10))
+            }
+        }
+        model.run { _,_,_ in SpeedReport(read:slow, write:fast) }
+        try await waitFor { model.speedPhase == .review }
+        model.stop()
+        try await waitFor { !model.running }
+        let stopped = try fm.contentsOfDirectory(atPath:output.path)
+        precondition(stopped.isEmpty && !model.attempted)
+
+        var attempts = 0
+        model.run { _,_,writing in
+            writing()
+            attempts += 1
+            return SpeedReport(read:fast, write:attempts == 1 ? slow : fast)
+        }
+        try await waitFor { model.speedPhase == .review }
+        precondition(!model.attempted && model.done == 0)
+        model.answerSpeedCheck(retry:true)
+        try await waitFor { !model.running }
+        precondition(attempts == 2 && model.copied == 3 && model.issues.isEmpty)
+
+        model.run { _,_,_ in SpeedReport(read:.unavailable, write:fast) }
+        try await waitFor { model.speedPhase == .review }
+        model.answerSpeedCheck(retry:false)
+        try await waitFor { !model.running }
+        precondition(model.existing == 3 && model.copied == 0 && model.issues.isEmpty)
+        print("Speed thresholds, small samples, timeout, Stop, Check Again, automatic start and Continue Anyway passed")
     }
 }

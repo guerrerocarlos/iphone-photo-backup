@@ -88,10 +88,18 @@ struct Interface: View {
         }.padding(16).background(card,in:RoundedRectangle(cornerRadius:14))
     }
 
+    func speedLabel(_ title: String, _ sample: SpeedSample, icon: String) -> some View {
+        HStack(spacing:6) {
+            Label(title, systemImage:icon).foregroundStyle(.secondary)
+            Text(sample.label).fontWeight(.semibold).monospacedDigit()
+                .foregroundStyle(sample.slow || sample.rate == nil ? Color.orange : Color.primary)
+        }.fixedSize()
+    }
+
     var progress: some View {
         VStack(alignment:.leading,spacing:15) {
             HStack(spacing:10) {
-                if model.scanning { ProgressView().controlSize(.small) }
+                if model.scanning || model.speedPhase == .reading || model.speedPhase == .writing { ProgressView().controlSize(.small) }
                 Text(model.status).font(.system(size:18,weight:.semibold)).lineLimit(2)
                 Spacer()
                 if model.total > 0 {
@@ -106,6 +114,13 @@ struct Interface: View {
                         .frame(width:proxy.size.width*model.fraction)
                 }
             }.frame(height:9)
+            if let speeds = model.speeds {
+                HStack(spacing:22) {
+                    speedLabel("Source read", speeds.read, icon:"arrow.up.circle")
+                    speedLabel("Destination write", speeds.write, icon:"arrow.down.circle")
+                    if speeds.read.small { Text("Small sample").foregroundStyle(.secondary) }
+                }.font(.callout).help("Short speed estimates before backup. Rates below 10 MB/s are flagged for samples of at least 1 MiB.")
+            }
             HStack {
                 if model.attempted { Text(model.summary).font(.callout).foregroundStyle(.secondary) }
                 else { Text("Original files stay on the source.").foregroundStyle(.secondary) }
@@ -151,9 +166,29 @@ struct Interface: View {
             HStack {
                 Eyebrow("Transfer activity")
                 Spacer()
-                if model.running { Text("\(model.active.count) active").font(.caption).foregroundStyle(.secondary) }
+                if model.running && model.speedPhase == .idle { Text("\(model.active.count) active").font(.caption).foregroundStyle(.secondary) }
             }.padding(.horizontal,3)
-            if model.rows.isEmpty {
+            if model.speedPhase != .idle {
+                VStack(spacing:10) {
+                    if model.speedPhase == .review, let warning = model.speeds?.warning {
+                        Label(warning, systemImage:"exclamationmark.triangle.fill").font(.headline).foregroundStyle(.orange)
+                        if model.speeds?.read == .unavailable, model.speeds?.write.slow == false {
+                            Text("The source may not support sample reads. Check the connection or continue with full files.")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Check the cables and try a direct USB port, then run the check again.").foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Button("Continue Anyway") { model.answerSpeedCheck(retry:false) }
+                            Button("Check Again") { model.answerSpeedCheck(retry:true) }.buttonStyle(.borderedProminent).tint(ink)
+                        }.disabled(model.stopping)
+                    } else {
+                        Label("Speed check", systemImage:"speedometer").font(.headline)
+                        Text("Backup will start automatically if speeds look good.").foregroundStyle(.secondary)
+                    }
+                }.multilineTextAlignment(.center).padding(10)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity).background(card,in:RoundedRectangle(cornerRadius:14))
+            } else if model.rows.isEmpty {
                 VStack(spacing:12) {
                     Image(systemName:"photo.on.rectangle.angled").font(.system(size:32,weight:.light)).foregroundStyle(ink)
                     Text("Photos and videos will appear here").font(.headline)

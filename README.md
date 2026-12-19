@@ -13,9 +13,18 @@ Requires macOS 14 or later on Apple Silicon. Drag the app from the disk image in
 1. Connect your iPhone by cable, unlock it and tap **Trust** if prompted. Keep it unlocked during the backup.
 2. Select the device in **Sources**. Large libraries can take a while to appear. You can also select a mounted drive or choose a folder to scan its subfolders.
 3. Choose a destination folder on a separate drive. Click **Start Backup**. The default is two workers for cameras and phones and four for folders. You can select one to eight. Try one if the device has trouble with concurrent requests.
-4. Check the counts for copied, already saved and failed files. The percentage counts successfully saved or matched items. Review any issues and verify your backup before deleting originals yourself.
+4. The speed check runs automatically. Review any warning before copying starts.
+5. Check the counts for copied, already saved and failed files. The percentage counts successfully saved or matched items. Review any issues and verify your backup before deleting originals yourself.
 
 The app copies the photos and videos that the device makes available to macOS. An iCloud-only original may be missing. Live Photo images and movies are separate files when the phone exposes both. Albums, edit sidecars and library databases are outside the backup. Folder scans skip hidden files, symlinks and package contents.
+
+## Speed check
+
+Each run measures **source read** and **destination write** in MB/s. It reads up to 8 MiB from the largest listed photo or video and writes the same amount of random data to a temporary file on the backup drive. The write includes a flush and excludes data preparation. The test leaves your media untouched. Speeds are estimates and can vary with caching, device latency and other activity.
+
+If either speed is below 10 MB/s, check the cables, try a direct USB port and click **Check Again**. If you disconnect a device, reselect it after reconnecting and restart the backup. Click **Continue Anyway** to proceed at the available speed or **Stop** to cancel. A slow result alone cannot identify a faulty cable.
+
+Each measurement has a five-second deadline. A timeout or unavailable measurement pauses for review. Some cameras do not support partial reads. If no file size is available, only the 8 MiB write test runs. Samples smaller than 1 MiB are labeled and exempt from the slow-speed warning.
 
 ## Resume an interrupted backup
 

@@ -30,6 +30,10 @@ struct Activity: Identifiable {
     @Published var stopping = false
     @Published var attempted = false
     @Published var showIssues = false
+    enum SpeedPhase { case idle, reading, writing, review }
+    @Published private(set) var speedPhase: SpeedPhase = .idle
+    @Published private(set) var speeds: SpeedReport?
+    private var decision: CheckedContinuation<Bool,Never>?
     private(set) var active = [Int:Activity]()
     private(set) var recent = [Activity]()
     private(set) var issues = [String]()
@@ -57,6 +61,7 @@ struct Activity: Identifiable {
             }
             if self.source?.id == key || affected(self.source?.url) {
                 self.stop("Source disconnected")
+                self.speeds = nil
                 self.generation = UUID()
                 self.scan?.cancel()
                 self.scanning = false
@@ -65,6 +70,7 @@ struct Activity: Identifiable {
             }
             if affected(self.output) {
                 self.stop("Destination disconnected")
+                self.speeds = nil
                 self.output = nil; self.space = nil
                 self.status = "Destination disconnected"
             }
@@ -95,6 +101,7 @@ struct Activity: Identifiable {
         else {
             output = url.resolvingSymlinksInPath()
             updateSpace()
+            speeds = nil
             if attempted { reset(); status = "Ready to back up" }
         }
     }
@@ -145,6 +152,7 @@ struct Activity: Identifiable {
     }
 
     private func reset() {
+        speeds = nil
         attempted = false
         active = [:]; recent = []; issues = catalog.issues
         copied = 0; existing = 0; failed = 0; bytes = 0
@@ -179,11 +187,42 @@ struct Activity: Identifiable {
         }
     }
 
-    func run() {
+    func answerSpeedCheck(retry: Bool) {
+        let pending = decision
+        decision = nil
+        pending?.resume(returning:retry)
+    }
+
+    typealias Check = @MainActor (Catalog, Destination, @escaping @MainActor () -> Void) async throws -> SpeedReport
+
+    private func verify(_ snapshot: Catalog, _ destination: Destination, check: Check) async throws {
+        while true {
+            try Task.checkCancellation()
+            speeds = nil
+            speedPhase = .reading
+            status = "Checking source read speed…"
+            let result = try await check(snapshot, destination) { [weak self] in
+                guard !Task.isCancelled else { return }
+                self?.speedPhase = .writing
+                self?.status = "Checking destination write speed…"
+            }
+            try Task.checkCancellation()
+            speeds = result
+            guard result.warning != nil else { return }
+            speedPhase = .review
+            status = "Review speed check"
+            let retry = await withCheckedContinuation { decision = $0 }
+            try Task.checkCancellation()
+            if !retry { return }
+        }
+    }
+
+    func run(check: @escaping Check = SpeedCheck.run) {
         guard canStart, let output, let source else { return }
         reset()
-        attempted = true; running = true; stopping = false
-        status = "Backing up"
+        running = true; stopping = false
+        status = "Preparing speed check…"
+        speedPhase = .reading
         activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"Backing up photos and videos")
         let snapshot = catalog, concurrency = workers
         job = Task {
@@ -191,12 +230,18 @@ struct Activity: Identifiable {
                 if let activity { ProcessInfo.processInfo.endActivity(activity) }
                 activity = nil
                 job = nil
+                speedPhase = .idle
                 active = [:]
                 running = false; stopping = false
                 updateSpace()
             }
             do {
                 let destination = try await Task.detached { try Destination(output,source:source.url) }.value
+                try await verify(snapshot, destination, check:check)
+                try Task.checkCancellation()
+                speedPhase = .idle
+                attempted = true
+                status = "Backing up"
                 let backup = Backup(catalog:snapshot,destination:destination,workers:concurrency) { [weak self] in self?.event($0) }
                 try await backup.run()
                 try Task.checkCancellation()
@@ -211,5 +256,6 @@ struct Activity: Identifiable {
     func stop(_ reason: String = "Backup stopped") {
         guard running else { return }
         stopping = true; status = "Stopping…"; stopReason = reason; job?.cancel()
+        answerSpeedCheck(retry:false)
     }
 }
