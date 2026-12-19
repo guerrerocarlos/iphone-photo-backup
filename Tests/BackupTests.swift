@@ -12,6 +12,7 @@ import UniformTypeIdentifiers
         let folder = root.appendingPathComponent("DCIM")
         let target = work.appendingPathComponent("Backup")
         for dir in [folder,target] { try fm.createDirectory(at:dir,withIntermediateDirectories:true) }
+        verifyGuidance(work)
         try verifyShortcut(work)
         try await verifyDatedFolders(work)
         try await verifyStopResume(work)
@@ -162,17 +163,20 @@ extension Tests {
         model.testSpeed(.write)
         precondition(!model.testing)
         model.testSpeed(.read)
+        precondition(model.guidance.heading == "Testing the source")
         try await waitFor { !model.testing }
+        precondition(model.status == "Choose a backup folder")
         let sourceOnly = model.speeds.read
         precondition(sourceOnly?.rate != nil && model.speeds.write == nil && !model.canStart)
         precondition(SpeedReport(read:fast).warning == nil && SpeedReport(write:slow).warning != nil)
 
         model.setDestination(output)
-        precondition(model.testing && !model.canStart)
+        precondition(model.testing && !model.canStart && model.guidance.heading == "Testing the destination")
         model.run()
         precondition(!model.running)
         try await waitFor { !model.testing }
         precondition(model.canStart && !model.attempted && model.speeds.read == sourceOnly)
+        precondition(model.status == "Ready to back up")
         let firstWrite = model.speeds.write
         model.testSpeed(.read)
         try await waitFor { !model.testing }
@@ -206,10 +210,10 @@ extension Tests {
         model.setDestination(source)
         precondition(model.speeds.read == retained && model.speeds.write == nil)
         try await waitFor { !model.testing }
-        precondition(model.speedError != nil && !model.canStart)
+        precondition(model.speedError != nil && !model.canStart && model.status == "Check the destination")
         model.testSpeed(.read)
         try await waitFor { !model.testing }
-        precondition(model.speedError != nil && !model.canStart)
+        precondition(model.speedError != nil && !model.canStart && model.status == "Check the destination")
 
         let other = Model()
         precondition(!other.canTestRead && !other.canTestWrite)
@@ -478,14 +482,16 @@ extension Tests {
         precondition(model.paused && model.canStart && model.done == 0)
         for completed in [1,3] {
             model.run()
-            precondition(model.running && !model.paused)
+            precondition(model.running && !model.paused && model.phase == .resuming)
             try await waitFor { lock.withLock { delayed != nil } }
+            precondition(model.guidance.heading == (completed == 1 ? "Copying and checking" : "One more attempt"))
             precondition(model.done == completed && model.copied == completed)
             model.stop()
-            precondition(model.stopping && !model.canStart)
+            precondition(model.stopping && !model.canStart && model.status == "Stopping…")
             model.run() // Cannot overlap cancellation with another backup.
             try await waitFor { !model.running }
             precondition(model.paused && !model.stopping && model.canStart && model.active == nil)
+            precondition(model.guidance.heading == "Resume when ready")
             precondition(model.done == completed && model.failed == 0 && model.issues.isEmpty)
             let late = lock.withLock { defer { delayed = nil }; return delayed }
             late?.finish(.success(nil))
@@ -506,5 +512,55 @@ extension Tests {
         precondition(!model.paused && !model.attempted && model.done == 0)
         model.cancelSpeedTest()
         print("Stop during setup, mid-file and mid-retry, late callbacks, cleanup, exact resume order and destination reset passed")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyGuidance(_ work: URL) {
+        let model = Model()
+        let phone = Device(id:"test",name:"Phone",icon:"iphone")
+        let folder = Device(id:"folder",name:"Card",icon:"folder",url:work)
+        precondition(model.guidance.heading == "Connect a device")
+        model.devices.cameras = [phone]
+        precondition(model.guidance.heading == "Choose a source")
+        model.source = phone
+        model.sourceNotice(.locked)
+        precondition(model.guidance.heading == "Unlock your device" && !model.canStart)
+        model.sourceNotice(.reading)
+        precondition(model.scanning && model.guidance.detail.contains("minutes"))
+        model.source = folder
+        precondition(model.guidance.heading == "Scanning folders")
+        model.sourceNotice(.failed("Access denied"))
+        precondition(model.status == "Access denied" && !model.scanning)
+        model.sourceNotice(.idle)
+        precondition(model.status == "No photos or videos found")
+        model.sourceNotice(.newMedia)
+        precondition(model.guidance.heading == "Refresh the library")
+        model.sourceNotice(.idle)
+        let item = Media(id:0,name:"test.jpg",kind:.photo,bytes:2,date:nil,input:.custom { _,_ in })
+        model.catalog.add(item)
+        model.output = work.appending(path:"Archive")
+        precondition(model.guidance.heading == "Finish the speed test")
+        model.speeds = SpeedReport(read:.timedOut,write:.unavailable)
+        precondition(model.guidance.heading == "Review Drive Speed")
+        model.phase = .preparing
+        precondition(model.guidance.heading == "Checking the destination")
+        model.phase = .copying
+        precondition(!model.guidance.detail.contains("unlocked"))
+        model.source = phone
+        precondition(model.guidance.detail.contains("unlocked"))
+        model.sourceNotice(.locked)
+        precondition(model.status == "Waiting for access" && model.running)
+        model.sourceNotice(.reading)
+        precondition(model.status == "Backing up" && !model.scanning)
+        model.event(.retry)
+        model.event(.failed(item,"Read error",true))
+        model.phase = .complete
+        precondition(model.guidance.heading == "Review the issues")
+        model.deviceLost(model.output!.path)
+        precondition(model.guidance.heading == "Reconnect the drive" && model.output == nil)
+        model.deviceLost(phone.id)
+        precondition(model.guidance.heading == "Reconnect the source" && model.source == nil)
+        print("Sidebar guidance for device discovery, access, scans, speed warnings, backup, issues and disconnects passed")
     }
 }

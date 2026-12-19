@@ -22,24 +22,35 @@ struct Activity: Identifiable {
     @Published var source: Device?
     @Published var output: URL?
     @Published var space: Int64?
-    @Published var scanning = false
+    @Published var sourceState: SourceState = .idle
+    @Published private(set) var destinationLost = false
     @Published var catalog = Catalog()
-    @Published var status = "Select a device to start"
-    @Published var running = false
-    @Published var stopping = false
-    @Published private(set) var paused = false
+    enum Phase { case idle, preparing, resuming, copying, retrying, stopping, stopped, complete, interrupted }
+    @Published var phase: Phase = .idle
+    var scanning: Bool { sourceState == .reading }
+    var running: Bool {
+        switch phase {
+        case .preparing, .resuming, .copying, .retrying, .stopping: return true
+        default: return false
+        }
+    }
+    var stopping: Bool { phase == .stopping }
+    var paused: Bool { phase == .stopped }
+    var attempted: Bool { phase != .idle }
     private var session: Backup?
-    @Published var attempted = false
     @Published var showIssues = false
     enum SpeedTarget { case read, write, both }
-    enum SpeedPhase: Equatable { case idle, reading, writing(SpeedSample?) }
+    enum SpeedPhase: Equatable { case idle, reading, validating, writing(SpeedSample?) }
     @Published private(set) var speedPhase: SpeedPhase = .idle
     @Published var speeds = SpeedReport()
     @Published var liveSpeeds = SpeedReport()
     @Published private(set) var speedError: String?
     private var speedJob: Task<Void,Never>?
     var testing: Bool { speedPhase != .idle }
-    var canTestRead: Bool { source != nil && !running && !testing && !scanning && total > 0 }
+    var canTestRead: Bool {
+        guard source != nil, !running, !testing, total > 0 else { return false }
+        return sourceState == .idle || sourceState == .newMedia
+    }
     var canTestWrite: Bool { output != nil && !running && !testing }
     var canTestBoth: Bool { canTestRead && canTestWrite }
     var canStart: Bool { canTestBoth && speeds.read != nil && speeds.write != nil && speedError == nil }
@@ -53,7 +64,6 @@ struct Activity: Identifiable {
     private var generation = UUID()
     private var lastUpdate = ContinuousClock.now
     private var activity: NSObjectProtocol?
-    private var stopReason = "Stopped"
     var done: Int { copied + existing }
     var total: Int { catalog.items.count }
     var fraction: Double { total == 0 ? 0 : Double(done)/Double(total) }
@@ -61,37 +71,47 @@ struct Activity: Identifiable {
     var summary: String { "\(copied) copied   ·   \(existing) already saved   ·   \(failed) failed" }
 
     func start() {
-        devices.didLose = { [weak self] key in
-            guard let self else { return }
-            func affected(_ url: URL?) -> Bool {
-                guard let path = url?.path else { return false }
-                return path == key || path.hasPrefix(key+"/")
-            }
-            if self.source?.id == key || affected(self.source?.url) {
-                self.disconnected("Source disconnected")
-                self.clearRead()
-                self.generation = UUID()
-                self.scan?.cancel()
-                self.scanning = false
-                self.source = nil
-                self.status = "Source disconnected"
-            }
-            if affected(self.output) {
-                self.disconnected("Destination disconnected")
-                self.clearWrite()
-                self.output = nil; self.space = nil
-                self.status = "Destination disconnected"
-            }
-        }
-        devices.status = { [weak self] text in
-            guard let self, !self.running, !self.paused else { return }
-            self.status = text
-        }
+        devices.didLose = { [weak self] in self?.deviceLost($0) }
+        devices.status = { [weak self] state in self?.sourceNotice(state) }
         devices.didCatalog = { [weak self] items,id in
-            guard let self, self.source?.camera != nil, !self.running, !self.paused else { return }
+            guard let self, self.source?.camera != nil, !self.attempted else { return }
             self.read { try Catalog.camera(items,device:id) }
         }
         devices.start()
+    }
+
+    func deviceLost(_ key: String) {
+        func affected(_ url: URL?) -> Bool {
+            guard let path = url?.path else { return false }
+            return path == key || path.hasPrefix(key+"/")
+        }
+        if source?.id == key || affected(source?.url) {
+            disconnected()
+            clearRead()
+            generation = UUID()
+            scan?.cancel()
+            sourceState = .disconnected
+            source = nil
+        }
+        if affected(output) {
+            disconnected()
+            clearWrite()
+            output = nil; space = nil
+            destinationLost = true
+        }
+    }
+
+    func sourceNotice(_ state: SourceState) {
+        guard source != nil else { return }
+        if attempted {
+            // A device unlock must not replace an active catalog or a completed summary.
+            // Explicitly selecting or refreshing a source resets the phase first.
+            if state == .locked { sourceState = .locked }
+            else if state == .reading { sourceState = .idle }
+            return
+        }
+        if state == .newMedia && (scanning || sourceState == .locked) { return }
+        sourceState = state
     }
 
     func choose(input: Bool) {
@@ -112,9 +132,10 @@ struct Activity: Identifiable {
     func setDestination(_ url: URL) {
         guard !running else { return }
         clearWrite()
+        destinationLost = false
         output = url.resolvingSymlinksInPath()
         updateSpace()
-        if attempted { reset(); status = "Ready to back up" }
+        if attempted { reset() }
         testSpeed(missingOnly:true)
     }
 
@@ -126,8 +147,7 @@ struct Activity: Identifiable {
         catalog = Catalog()
         reset()
         source = device
-        scanning = true
-        status = device.camera == nil ? "Finding photos and videos…" : "Reading device library…"
+        sourceState = .reading
         devices.open(device.camera)
         if let url = device.url { read { try Catalog.disk(url) } }
     }
@@ -135,7 +155,7 @@ struct Activity: Identifiable {
     private func read(_ load: @escaping () throws -> Catalog) {
         scan?.cancel()
         clearRead()
-        scanning = true
+        sourceState = .reading
         let token = UUID()
         generation = token
         let task = Task.detached(priority:.userInitiated) { try load() }
@@ -143,14 +163,14 @@ struct Activity: Identifiable {
         Task {
             let result = await task.result
             guard token == generation else { return }
-            scanning = false
             switch result {
             case .success(let catalog):
                 self.catalog = catalog
                 issues = catalog.issues
-                status = total > 0 ? "Ready to back up" : "No photos or videos found"
+                guard sourceState != .locked else { return }
+                sourceState = .idle
                 testSpeed(missingOnly:true)
-            case .failure(let error): status = error.localizedDescription
+            case .failure(let error): sourceState = .failed(error.localizedDescription)
             }
         }
     }
@@ -167,15 +187,16 @@ struct Activity: Identifiable {
     }
 
     private func reset() {
-        session = nil; paused = false
-        attempted = false
+        session = nil; phase = .idle
         active = nil; recent = []; issues = catalog.issues
         copied = 0; existing = 0; failed = 0; bytes = 0
     }
 
     func event(_ event: Event) {
         switch event {
-        case .began(let item,_): active = Activity(item)
+        case .began(let item,let pass):
+            if pass == 1 && phase == .copying { phase = .retrying }
+            active = Activity(item)
         case .progress(let id,let n,let checking):
             guard active?.id == id else { return }
             active?.bytes = n
@@ -196,7 +217,7 @@ struct Activity: Identifiable {
             recent.insert(row,at:0)
         case .retry:
             recent.removeAll { $0.problem }
-            status = "Retrying missed files"
+            if !stopping { phase = .retrying }
         }
         if recent.count > 20 { recent.removeLast() }
         if ContinuousClock.now - lastUpdate > .milliseconds(90) {
@@ -236,7 +257,7 @@ struct Activity: Identifiable {
         let sourceURL = source?.url, destination = output
         let measureRead = target != .write && (!missingOnly || speeds.read == nil)
         let measureWrite = target != .read && (!missingOnly || speeds.write == nil)
-        speedPhase = measureRead ? .reading : .writing(speeds.read)
+        speedPhase = measureRead ? .reading : measureWrite ? .writing(speeds.read) : .validating
         speedJob = Task {
             var result = speeds
             do {
@@ -275,10 +296,7 @@ struct Activity: Identifiable {
         guard canStart, let output, let source else { return }
         let resuming = paused
         if !resuming { reset() }
-        paused = false
-        running = true; stopping = false
-        attempted = true
-        status = resuming ? "Resuming backup…" : "Preparing backup…"
+        phase = resuming ? .resuming : .preparing
         activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"Backing up photos and videos")
         let snapshot = catalog
         job = Task {
@@ -287,7 +305,6 @@ struct Activity: Identifiable {
                 activity = nil
                 job = nil
                 active = nil
-                running = false; stopping = false
                 liveSpeeds = SpeedReport()
                 updateSpace()
             }
@@ -305,7 +322,7 @@ struct Activity: Identifiable {
                     backup = Backup(catalog:snapshot,destination:destination) { [weak self] in self?.event($0) }
                     session = backup
                 }
-                status = "Backing up"
+                phase = .copying
                 let meter = TransferMeter()
                 let monitor = Task {
                     while !Task.isCancelled {
@@ -317,29 +334,25 @@ struct Activity: Identifiable {
                 defer { monitor.cancel() }
                 try await backup.run(meter:meter)
                 session = nil
-                status = issues.isEmpty ? "Backup complete" : "Finished with issues"
+                phase = .complete
             } catch {
-                paused = Task.isCancelled && self.source != nil && self.output != nil
+                phase = Task.isCancelled && self.source != nil && self.output != nil ? .stopped : .interrupted
                 if !paused { session = nil }
-                status = Task.isCancelled ? stopReason : "Backup interrupted"
                 if !Task.isCancelled { issues.append(error.localizedDescription); showIssues = true }
             }
         }
     }
 
-    private func disconnected(_ reason: String) {
+    private func disconnected() {
         session = nil
-        paused = false
-        cancelJob(reason)
+        if paused { phase = .interrupted }
+        stop()
     }
 
     func stop() {
-        cancelJob("Backup stopped")
-    }
-
-    private func cancelJob(_ reason: String) {
         if testing { cancelSpeedTest() }
         guard running else { return }
-        stopping = true; status = "Stopping…"; stopReason = reason; job?.cancel()
+        phase = .stopping
+        job?.cancel()
     }
 }

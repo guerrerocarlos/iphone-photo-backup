@@ -28,6 +28,8 @@ You can also [download the disk image](https://github.com/guerrerocarlos/iphone-
 4. Review the speeds, use **Test Both** if needed, then click **Start Backup** to copy your media. The app processes one file at a time for all sources. It retries failed transfers after the first pass.
 5. Check the counts for copied, already saved and failed files. The percentage counts successfully saved or matched items. Review any issues and verify your backup before deleting originals yourself.
 
+The bottom of **Sources** explains the current step and what to do next. It shows when a device needs unlocking, when the library is still loading, and when to choose a backup folder. During backup it explains copying, verification and retries. Afterward it points you to the backup in Finder or to **Issues** if a file needs attention.
+
 The app copies the photos and videos that the device makes available to macOS. An iCloud-only original may be missing. Live Photo images and movies are separate files when the phone exposes both. Albums, edit sidecars and library databases are outside the backup. Folder scans skip hidden files, symlinks and package contents.
 
 ## How files are organized

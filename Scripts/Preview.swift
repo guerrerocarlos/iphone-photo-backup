@@ -14,7 +14,7 @@ import SwiftUI
         m.space = 784_000_000_000
         m.liveSpeeds = SpeedReport(read:.measured(bytes:143_500_000,seconds:5),
                                write:.measured(bytes:142_000_000,seconds:5))
-        m.attempted = true; m.running = true; m.status = "Backing up"
+        m.phase = .copying
         for i in 0..<1840 {
             let video = i % 7 == 0
             let bytes = video ? 143_700_000 : 4_200_000 + (i % 8)*300_000

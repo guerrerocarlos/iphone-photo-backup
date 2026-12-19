@@ -35,7 +35,8 @@ struct Interface: View {
     }
 
     var sidebar: some View {
-        VStack(alignment:.leading,spacing:16) {
+        let guide = model.guidance
+        return VStack(alignment:.leading,spacing:16) {
             HStack {
                 Eyebrow("Sources")
                 Spacer()
@@ -58,11 +59,11 @@ struct Interface: View {
                 }
             }
             VStack(alignment:.leading,spacing:11) {
-                Image(systemName:"cable.connector").font(.title2).foregroundStyle(.secondary)
-                Text("Connecting an iPhone").font(.system(size:12,weight:.semibold))
-                Text("Connect with a cable, unlock your iPhone and tap Trust if prompted. Keep it unlocked during backup.")
+                Image(systemName:guide.icon).font(.title2).foregroundStyle(.secondary).accessibilityHidden(true)
+                Text(guide.heading).font(.system(size:12,weight:.semibold)).fixedSize(horizontal:false,vertical:true)
+                Text(guide.detail)
                     .font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
-            }.padding(10)
+            }.padding(10).accessibilityElement(children:.combine)
         }.padding(.horizontal,14).padding(.vertical,22).frame(width:225).background(card)
     }
 
@@ -165,20 +166,11 @@ struct Interface: View {
                 : "Pre-backup estimates in MB/s. Samples of at least 1 MiB are flagged below 10 MB/s.")
     }
 
-    var progressTitle: String {
-        if !model.attempted && !model.running {
-            if model.testing { return "Testing drive speeds…" }
-            if model.speedError != nil { return "Check the destination" }
-            if model.canTestBoth && !model.canStart { return "Speed test canceled" }
-        }
-        return model.status
-    }
-
     var progress: some View {
         VStack(alignment:.leading,spacing:15) {
             HStack(spacing:10) {
                 if model.scanning { ProgressView().controlSize(.small) }
-                Text(progressTitle).font(.system(size:18,weight:.semibold)).lineLimit(2)
+                Text(model.status).font(.system(size:18,weight:.semibold)).lineLimit(2)
                 Spacer()
                 if model.total > 0 {
                     Text("\(model.done.formatted()) / \(model.total.formatted())").monospacedDigit().foregroundStyle(.secondary)
@@ -246,15 +238,8 @@ struct Interface: View {
                 VStack(spacing:7) {
                     Image(systemName:"photo.on.rectangle.angled").font(.system(size:25,weight:.light)).foregroundStyle(ink)
                     Text("Photos and videos will appear here").font(.headline)
-                    Text(model.running ? "Preparing transfers…" :
-                         model.testing ? "Review the results below before starting your backup." :
-                         model.speedError != nil ? "Check the message below or choose another backup folder." :
-                         model.paused ? "Click Resume Backup to continue from the interrupted file." :
-                         model.canStart ? "Review the speeds below, then click Start Backup." :
-                         model.canTestBoth ? "Run a speed test below before starting your backup." :
-                         model.source == nil && model.output != nil ? "Choose a source to back up, or test the destination below." :
-                         model.canTestRead && model.output == nil ? "Choose a backup folder or test the source below." :
-                         "Select a source and choose a backup folder.").foregroundStyle(.secondary)
+                    Text("You’ll see the progress of each file as it’s checked or copied.")
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).background(card,in:RoundedRectangle(cornerRadius:14))
             } else {
                 ScrollView {

@@ -10,6 +10,10 @@ struct Device: Identifiable {
     var url: URL?
 }
 
+enum SourceState: Equatable {
+    case idle, reading, locked, failed(String), newMedia, disconnected
+}
+
 @MainActor
 final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowserDelegate, @preconcurrency ICCameraDeviceDelegate {
     private let browser = ICDeviceBrowser()
@@ -18,7 +22,7 @@ final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowser
     var opened: ICCameraDevice?
     var didCatalog: (([ICCameraItem],String?) -> Void)?
     var didLose: ((String) -> Void)?
-    var status: ((String) -> Void)?
+    var status: ((SourceState) -> Void)?
     private var ready = false
 
     func start() {
@@ -63,9 +67,9 @@ final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowser
         ready = false
         guard let camera else { return }
         camera.delegate = self
-        if camera.isAccessRestrictedAppleDevice { status?("Unlock the device and tap Trust if asked.") }
+        if camera.isAccessRestrictedAppleDevice { status?(.locked) }
         if !camera.hasOpenSession { camera.requestOpenSession() }
-        else if camera.contentCatalogPercentCompleted == 100 { catalog(camera) }
+        else if camera.contentCatalogPercentCompleted == 100 { ready = true; catalog(camera) }
     }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
@@ -83,7 +87,7 @@ final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowser
     }
     func device(_ device: ICDevice, didOpenSessionWithError error: Error?) {
         guard device === opened else { if error == nil { device.requestCloseSession() }; return }
-        if let error { status?(error.localizedDescription + " Try reconnecting the device.") }
+        if let error { status?(.failed(error.localizedDescription)) }
     }
     func device(_ device: ICDevice, didCloseSessionWithError error: Error?) {
         guard device === opened else { device.delegate = nil; return }
@@ -96,19 +100,20 @@ final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowser
         catalog(camera)
     }
     private func catalog(_ camera: ICCameraDevice) {
-        guard !camera.isAccessRestrictedAppleDevice else { status?("Unlock your device to read its library."); return }
+        guard !camera.isAccessRestrictedAppleDevice else { status?(.locked); return }
         didCatalog?(camera.mediaFiles ?? [],camera.uuidString ?? camera.persistentIDString ?? camera.serialNumberString)
     }
     func cameraDeviceDidRemoveAccessRestriction(_ camera: ICDevice) {
         if let camera = camera as? ICCameraDevice, camera === opened {
-            if ready { catalog(camera) } else { status?("Reading device library…") }
+            status?(.reading)
+            if ready { catalog(camera) }
         }
     }
     func cameraDeviceDidEnableAccessRestriction(_ camera: ICDevice) {
-        if camera === opened { status?("Unlock the device to continue.") }
+        if camera === opened { status?(.locked) }
     }
     func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {
-        if ready && camera === opened && !items.isEmpty { status?("New media available. Refresh to rescan.") }
+        if ready && camera === opened && !items.isEmpty { status?(.newMedia) }
     }
     func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {}
     func cameraDevice(_ camera: ICCameraDevice, didRenameItems items: [ICCameraItem]) {}
