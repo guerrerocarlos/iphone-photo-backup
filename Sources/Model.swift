@@ -27,6 +27,8 @@ struct Activity: Identifiable {
     @Published var status = "Select a device to start"
     @Published var running = false
     @Published var stopping = false
+    @Published private(set) var paused = false
+    private var session: Backup?
     @Published var attempted = false
     @Published var showIssues = false
     enum SpeedTarget { case read, write, both }
@@ -66,7 +68,7 @@ struct Activity: Identifiable {
                 return path == key || path.hasPrefix(key+"/")
             }
             if self.source?.id == key || affected(self.source?.url) {
-                self.stop("Source disconnected")
+                self.disconnected("Source disconnected")
                 self.clearRead()
                 self.generation = UUID()
                 self.scan?.cancel()
@@ -75,18 +77,18 @@ struct Activity: Identifiable {
                 self.status = "Source disconnected"
             }
             if affected(self.output) {
-                self.stop("Destination disconnected")
+                self.disconnected("Destination disconnected")
                 self.clearWrite()
                 self.output = nil; self.space = nil
                 self.status = "Destination disconnected"
             }
         }
         devices.status = { [weak self] text in
-            guard let self, !self.running else { return }
+            guard let self, !self.running, !self.paused else { return }
             self.status = text
         }
         devices.didCatalog = { [weak self] items,id in
-            guard let self, self.source?.camera != nil, !self.running else { return }
+            guard let self, self.source?.camera != nil, !self.running, !self.paused else { return }
             self.read { try Catalog.camera(items,device:id) }
         }
         devices.start()
@@ -165,6 +167,7 @@ struct Activity: Identifiable {
     }
 
     private func reset() {
+        session = nil; paused = false
         attempted = false
         active = nil; recent = []; issues = catalog.issues
         copied = 0; existing = 0; failed = 0; bytes = 0
@@ -270,9 +273,12 @@ struct Activity: Identifiable {
 
     func run() {
         guard canStart, let output, let source else { return }
-        reset()
+        let resuming = paused
+        if !resuming { reset() }
+        paused = false
         running = true; stopping = false
-        status = "Preparing backup…"
+        attempted = true
+        status = resuming ? "Resuming backup…" : "Preparing backup…"
         activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"Backing up photos and videos")
         let snapshot = catalog
         job = Task {
@@ -286,12 +292,22 @@ struct Activity: Identifiable {
                 updateSpace()
             }
             do {
-                let destination = try await Task.detached { try Destination(output,source:source.url) }.value
                 try Task.checkCancellation()
-                attempted = true
+                let backup: Backup
+                if let session {
+                    backup = session
+                } else {
+                    let prepare = Task.detached { try Destination(output,source:source.url) }
+                    let destination = try await withTaskCancellationHandler {
+                        try await prepare.value
+                    } onCancel: { prepare.cancel() }
+                    try Task.checkCancellation()
+                    backup = Backup(catalog:snapshot,destination:destination) { [weak self] in self?.event($0) }
+                    session = backup
+                }
                 status = "Backing up"
-                let backup = Backup(catalog:snapshot,destination:destination) { [weak self] in self?.event($0) }
-                let monitor = Task { [meter = backup.meter] in
+                let meter = TransferMeter()
+                let monitor = Task {
                     while !Task.isCancelled {
                         do { try await Task.sleep(for:.milliseconds(500)) } catch { return }
                         guard !Task.isCancelled else { return }
@@ -299,17 +315,29 @@ struct Activity: Identifiable {
                     }
                 }
                 defer { monitor.cancel() }
-                try await backup.run()
-                try Task.checkCancellation()
+                try await backup.run(meter:meter)
+                session = nil
                 status = issues.isEmpty ? "Backup complete" : "Finished with issues"
             } catch {
+                paused = Task.isCancelled && self.source != nil && self.output != nil
+                if !paused { session = nil }
                 status = Task.isCancelled ? stopReason : "Backup interrupted"
                 if !Task.isCancelled { issues.append(error.localizedDescription); showIssues = true }
             }
         }
     }
 
-    func stop(_ reason: String = "Backup stopped") {
+    private func disconnected(_ reason: String) {
+        session = nil
+        paused = false
+        cancelJob(reason)
+    }
+
+    func stop() {
+        cancelJob("Backup stopped")
+    }
+
+    private func cancelJob(_ reason: String) {
         if testing { cancelSpeedTest() }
         guard running else { return }
         stopping = true; status = "Stopping…"; stopReason = reason; job?.cancel()

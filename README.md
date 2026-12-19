@@ -57,9 +57,15 @@ Verification and skipped files add no transfer bytes. Time spent checking files 
 
 Each measurement has a five-second deadline. The panel reports timeouts and unavailable measurements. Some cameras do not support partial reads. If no file size is available, only the 8 MiB write test runs. Samples smaller than 1 MiB are labeled and exempt from the slow-speed warning.
 
-## Resume an interrupted backup
+## Stop and resume
 
-Reconnect the device, select the **same destination folder** and click **Start Backup** or **Back Up Again**. Refresh the source first if its contents have changed. Completed files are checked again. A partially transferred file starts over. Restarting a backup is manual.
+Click **Stop** beside the progress bar to cancel the current transfer. The app discards the partial copy and keeps completed files, progress counts and queued retries. Wait for **Backup stopped** before unplugging a device.
+
+Click **Resume Backup** with the same source and destination still selected to continue from the interrupted file. That file starts over. Completed files stay counted and the live speed average starts fresh.
+
+Refreshing the source, changing either selection, disconnecting a drive or quitting the app clears the in-memory queue. To continue after that, select the same source and destination folder and click **Start Backup** or **Back Up Again**. The app checks existing copies and skips matches. Use this method if the files have changed since you stopped.
+
+## Verification and retries
 
 - A transfer with no progress for 60 seconds gives way to the next file. Failed items get one more attempt, one at a time, after the first pass.
 - Each transfer uses a private staging folder on the destination. The app checks file size when available and computes SHA-256. For disk sources it also compares the hash of the source stream with the staged copy.

@@ -200,10 +200,17 @@ struct Interface: View {
                     Button("Issues (\(model.issues.count))") { model.showIssues = true }
                 }
                 if model.running {
-                    Button("Stop",role:.destructive) { model.stop() }.controlSize(.large).disabled(model.stopping)
+                    Button { model.stop() } label: {
+                        Label(model.stopping ? "Stopping…" : "Stop",systemImage:"stop.fill")
+                    }
+                    .controlSize(.large).buttonStyle(.borderedProminent).tint(.red).disabled(model.stopping)
+                    .help("Keep completed files and resume later from the interrupted file.")
                 } else {
-                    Button(model.attempted ? "Back Up Again" : "Start Backup") { model.run() }
-                        .controlSize(.large).buttonStyle(.borderedProminent).tint(ink).disabled(!model.canStart)
+                    Button { model.run() } label: {
+                        if model.paused { Label("Resume Backup",systemImage:"play.fill") }
+                        else { Text(model.attempted ? "Back Up Again" : "Start Backup") }
+                    }
+                    .controlSize(.large).buttonStyle(.borderedProminent).tint(ink).disabled(!model.canStart)
                 }
             }
         }.padding(19).background(card,in:RoundedRectangle(cornerRadius:14))
@@ -242,6 +249,7 @@ struct Interface: View {
                     Text(model.running ? "Preparing transfers…" :
                          model.testing ? "Review the results below before starting your backup." :
                          model.speedError != nil ? "Check the message below or choose another backup folder." :
+                         model.paused ? "Click Resume Backup to continue from the interrupted file." :
                          model.canStart ? "Review the speeds below, then click Start Backup." :
                          model.canTestBoth ? "Run a speed test below before starting your backup." :
                          model.source == nil && model.output != nil ? "Choose a source to back up, or test the destination below." :

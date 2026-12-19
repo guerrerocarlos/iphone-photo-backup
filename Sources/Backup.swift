@@ -63,6 +63,7 @@ actor Destination {
         journal = receiptRoot.appendingPathComponent("iPhone Photos Backup/Receipts/"+id+".jsonl")
         if let data = try? Data(contentsOf: journal, options: .mappedIfSafe) {
             for line in data.split(separator:10) {
+                try Task.checkCancellation()
                 if let r = try? JSONDecoder().decode(Receipt.self,from:line), Kind.detect(r.file) != nil { receipts[r.key] = r }
             }
         }
@@ -226,44 +227,51 @@ enum Event {
     case retry
 }
 
-struct Backup {
-    let catalog: Catalog
-    let destination: Destination
-    var meter = TransferMeter()
-    var timeout: Duration = .seconds(60)
-    let emit: @MainActor (Event) -> Void
+/// Keep the current pass and its position while the user stops a backup.
+/// Only advance after the destination reports a result for this file.
+actor Backup {
+    private let destination: Destination
+    private let timeout: Duration
+    private let emit: @MainActor (Event) -> Void
+    private var pending: [Media]
+    private var retry = [Media]()
+    private var next = 0
+    private var pass = 0
 
-    private func process(_ item: Media, pass: Int) async -> Media? {
-        await emit(.began(item,pass))
-        do {
-            let created = try await destination.copy(item,timeout:timeout,meter:meter) { bytes, checking in
-                Task { @MainActor in emit(.progress(item.id,bytes,checking)) }
-            }
-            await emit(.finished(item,created))
-            return nil
-        } catch {
-            if Task.isCancelled { return nil }
-            await emit(.failed(item,error.localizedDescription,pass == 1))
-            return item
-        }
+    init(catalog: Catalog, destination: Destination, timeout: Duration = .seconds(60),
+         emit: @escaping @MainActor (Event) -> Void) {
+        pending = catalog.items
+        self.destination = destination
+        self.timeout = timeout
+        self.emit = emit
     }
 
-    func run() async throws {
-        var pending = catalog.items
-        for pass in 0...1 where !pending.isEmpty {
+    func run(meter: TransferMeter = TransferMeter()) async throws {
+        while next < pending.count || !retry.isEmpty {
             try Task.checkCancellation()
-            if pass == 1 { await emit(.retry) }
-            var retry = [Media]()
-            for item in pending {
-                try Task.checkCancellation()
-                let failed = await process(item,pass:pass)
-                try Task.checkCancellation()
-                if let failed {
-                    try destination.check()
-                    if pass == 0 { retry.append(failed) }
-                }
+            if next == pending.count {
+                pending = retry
+                retry = []
+                next = 0
+                pass = 1
+                await emit(.retry)
             }
-            pending = retry
+            let item = pending[next]
+            await emit(.began(item,pass))
+            do {
+                try Task.checkCancellation()
+                let created = try await destination.copy(item,timeout:timeout,meter:meter) { [emit] bytes, checking in
+                    Task { @MainActor in emit(.progress(item.id,bytes,checking)) }
+                }
+                await emit(.finished(item,created))
+            } catch {
+                // Cancellation leaves this item in place, even during the retry pass.
+                try Task.checkCancellation()
+                await emit(.failed(item,error.localizedDescription,pass == 1))
+                try destination.check()
+                if pass == 0 { retry.append(item) }
+            }
+            next += 1
         }
     }
 }

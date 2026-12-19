@@ -14,6 +14,7 @@ import UniformTypeIdentifiers
         for dir in [folder,target] { try fm.createDirectory(at:dir,withIntermediateDirectories:true) }
         try verifyShortcut(work)
         try await verifyDatedFolders(work)
+        try await verifyStopResume(work)
         verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
@@ -432,5 +433,78 @@ extension Tests {
         writer.endSession(atSourceTime:CMTime(value:1,timescale:24))
         await writer.finishWriting()
         precondition(writer.status == .completed)
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyStopResume(_ work: URL) async throws {
+        let fm = FileManager.default
+        let target = work.appending(path:"StopResume")
+        try fm.createDirectory(at:target,withIntermediateDirectories:false)
+        let model = Model()
+        model.source = Device(id:"phone",name:"Phone",icon:"iphone")
+        model.output = target
+        model.speeds = SpeedReport(read:.unavailable,write:.unavailable)
+        let lock = NSLock()
+        var order = [Int]()
+        var delayed: Transfer?
+        for id in 0..<4 {
+            model.catalog.add(Media(id:id,name:"Image-\(id).jpg",kind:.photo,bytes:2,date:nil,input:.custom { file, transfer in
+                let attempt = lock.withLock {
+                    order.append(id)
+                    return order.filter { $0 == id }.count
+                }
+                if id == 1 && attempt == 1 { throw Problem("Retry this photo") }
+                if (id == 2 && attempt == 1) || (id == 1 && attempt == 2) {
+                    try Data([1]).write(to:file)
+                    lock.withLock { delayed = transfer }
+                    return
+                }
+                try Data([1,2]).write(to:file)
+                transfer.finish(.success(nil))
+            }))
+        }
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(4)
+            while !condition() {
+                precondition(ContinuousClock.now < deadline,"Stuck at \(model.status)")
+                try await Task.sleep(for:.milliseconds(10))
+            }
+        }
+        // Stop before preparation has even started.
+        model.run()
+        model.stop()
+        try await waitFor { !model.running }
+        precondition(model.paused && model.canStart && model.done == 0)
+        for completed in [1,3] {
+            model.run()
+            precondition(model.running && !model.paused)
+            try await waitFor { lock.withLock { delayed != nil } }
+            precondition(model.done == completed && model.copied == completed)
+            model.stop()
+            precondition(model.stopping && !model.canStart)
+            model.run() // Cannot overlap cancellation with another backup.
+            try await waitFor { !model.running }
+            precondition(model.paused && !model.stopping && model.canStart && model.active == nil)
+            precondition(model.done == completed && model.failed == 0 && model.issues.isEmpty)
+            let late = lock.withLock { defer { delayed = nil }; return delayed }
+            late?.finish(.success(nil))
+            let files = try fm.subpathsOfDirectory(atPath:target.path)
+            precondition(!files.contains { $0.hasPrefix(".ipb-") })
+            precondition(files.filter { $0.hasSuffix(".jpg") }.count == completed)
+        }
+        model.run()
+        try await waitFor { !model.running }
+        precondition(!model.paused && model.done == 4 && model.copied == 4 && model.failed == 0)
+        precondition(model.rows.count == 4 && model.status == "Backup complete")
+        precondition(lock.withLock { order == [0,1,2,2,3,1,1] })
+        model.run()
+        model.stop()
+        try await waitFor { !model.running }
+        precondition(model.paused)
+        model.setDestination(work)
+        precondition(!model.paused && !model.attempted && model.done == 0)
+        model.cancelSpeedTest()
+        print("Stop during setup, mid-file and mid-retry, late callbacks, cleanup, exact resume order and destination reset passed")
     }
 }
