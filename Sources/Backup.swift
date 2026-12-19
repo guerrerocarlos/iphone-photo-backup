@@ -49,7 +49,7 @@ struct BackupFolder {
 /// No file is ever opened for writing outside our private scratch directory.
 actor Destination {
     nonisolated let root: URL
-    private nonisolated let validated: BackupFolder
+    nonisolated let validated: BackupFolder
     private let journal: URL
     private var receipts = [String:Receipt]()
     private var journalError = false
@@ -123,7 +123,7 @@ actor Destination {
         }
     }
 
-    private func publish(_ item: Media, staged: URL, day: CaptureDay, size: Int64, hash: String) throws -> Bool {
+    private func publish(_ item: Media, staged: URL, day: CaptureDay, size: Int64, hash: String) throws -> SavedCopy {
         try Task.checkCancellation()
         try check()
         // Devices without a usable receipt may still match an older flat backup.
@@ -132,7 +132,7 @@ actor Destination {
         case .camera, .custom:
             if let old = try Self.match(in:root,name:item.name,size:size,digest:{ hash }) {
                 record(item,target:old,day:nil,size:size,hash:hash)
-                return false
+                return SavedCopy(target:old,day:nil,created:false)
             }
         }
         guard let folder = try day.folder(under:root,name:item.name,create:true) else {
@@ -152,18 +152,23 @@ actor Destination {
             }
             if code == 0 {
                 record(item,target:target,day:day,size:size,hash:hash)
-                return true
+                return SavedCopy(target:target,day:day,created:true)
             }
             guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue:code) ?? .EIO) }
             if (try? Self.size(target)) == size, try Self.hash(target) == hash {
                 record(item,target:target,day:day,size:size,hash:hash)
-                return false
+                return SavedCopy(target:target,day:day,created:false)
             }
             suffix += 1
         }
     }
 
     nonisolated func copy(_ item: Media, timeout: Duration, meter: TransferMeter = TransferMeter(), update: @escaping (Int64,Bool) -> Void) async throws -> Bool {
+        try await copyResult(item,timeout:timeout,meter:meter,update:update).created
+    }
+
+    nonisolated func copyResult(_ item: Media, timeout: Duration, meter: TransferMeter,
+                                update: @escaping (Int64,Bool) -> Void) async throws -> SavedCopy {
         try check()
         guard Kind.detect(item.name) != nil else { throw Problem("Invalid media name.") }
         var sourceDay: CaptureDay?
@@ -181,7 +186,7 @@ actor Destination {
                         sourceHash = value
                         return value
                     }
-                    if found != nil { return false }
+                    if let found { return SavedCopy(target:found,day:folder == root ? nil : day,created:false) }
                 }
             }
         }
@@ -192,7 +197,9 @@ actor Destination {
             } else { folder = root }
             if let existing = folder?.appendingPathComponent(r.file), (try? Self.size(existing)) == r.size {
                 update(0,true)
-                if try Self.hash(existing) == r.hash { return false }
+                if try Self.hash(existing) == r.hash {
+                    return SavedCopy(target:existing,day:r.day.flatMap(CaptureDay.init),created:false)
+                }
             }
         }
         try Task.checkCancellation()
@@ -225,6 +232,7 @@ enum Event {
     case finished(Media,Bool)
     case failed(Media,String,Bool)
     case retry
+    case checkpointError(String)
 }
 
 /// Keep the current pass and its position while the user stops a backup.
@@ -237,16 +245,34 @@ actor Backup {
     private var retry = [Media]()
     private var next = 0
     private var pass = 0
+    private var checkpoint: ResumePlan?
 
-    init(catalog: Catalog, destination: Destination, timeout: Duration = .seconds(60),
+    init(catalog: Catalog, destination: Destination, timeout: Duration = .seconds(60), plan: ResumePlan? = nil,
          emit: @escaping @MainActor (Event) -> Void) {
-        pending = catalog.items
+        checkpoint = plan
+        pending = plan?.pending ?? catalog.items
+        retry = plan?.retry ?? []
         self.destination = destination
         self.timeout = timeout
         self.emit = emit
     }
 
+    private func persist(_ action: (inout ResumePlan) throws -> Void) async {
+        guard var log = checkpoint else { return }
+        do {
+            try action(&log)
+            checkpoint = log
+        }
+        catch {
+            checkpoint = nil
+            await emit(.checkpointError(error.localizedDescription))
+        }
+    }
+
     func run(meter: TransferMeter = TransferMeter()) async throws {
+        try Task.checkCancellation()
+        try checkpoint?.check()
+        await persist { try $0.begin() }
         while next < pending.count || !retry.isEmpty {
             try Task.checkCancellation()
             if next == pending.count {
@@ -260,18 +286,22 @@ actor Backup {
             await emit(.began(item,pass))
             do {
                 try Task.checkCancellation()
-                let created = try await destination.copy(item,timeout:timeout,meter:meter) { [emit] bytes, checking in
+                let result = try await destination.copyResult(item,timeout:timeout,meter:meter) { [emit] bytes, checking in
                     Task { @MainActor in emit(.progress(item.id,bytes,checking)) }
                 }
-                await emit(.finished(item,created))
+                await persist { try $0.record(item,result:result) }
+                await emit(.finished(item,result.created))
             } catch {
                 // Cancellation leaves this item in place, even during the retry pass.
                 try Task.checkCancellation()
                 await emit(.failed(item,error.localizedDescription,pass == 1))
                 try destination.check()
                 if pass == 0 { retry.append(item) }
+                let finalError = pass == 1 ? error.localizedDescription : nil
+                await persist { try $0.missed(item,finalError:finalError) }
             }
             next += 1
         }
+        await persist { try $0.finish() }
     }
 }

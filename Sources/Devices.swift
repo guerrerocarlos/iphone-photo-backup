@@ -101,7 +101,8 @@ final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowser
     }
     private func catalog(_ camera: ICCameraDevice) {
         guard !camera.isAccessRestrictedAppleDevice else { status?(.locked); return }
-        didCatalog?(camera.mediaFiles ?? [],camera.uuidString ?? camera.persistentIDString ?? camera.serialNumberString)
+        let id = [camera.uuidString,camera.persistentIDString,camera.serialNumberString].compactMap { $0 }.first { !$0.isEmpty }
+        didCatalog?(camera.mediaFiles ?? [],id)
     }
     func cameraDeviceDidRemoveAccessRestriction(_ camera: ICDevice) {
         if let camera = camera as? ICCameraDevice, camera === opened {

@@ -38,9 +38,14 @@ struct Activity: Identifiable {
     var paused: Bool { phase == .stopped }
     var attempted: Bool { phase != .idle }
     private var session: Backup?
+    private var plan: ResumePlan?
+    private let stateRoot: URL
+    init(stateRoot: URL = .applicationSupportDirectory) { self.stateRoot = stateRoot }
+    var recovered: Bool { paused && plan?.restored == true }
+    var nextFile: String? { plan?.pending.first?.name ?? plan?.retry.first?.name }
     @Published var showIssues = false
     enum SpeedTarget { case read, write, both }
-    enum SpeedPhase: Equatable { case idle, reading, validating, writing(SpeedSample?) }
+    enum SpeedPhase: Equatable { case idle, reading, validating, restoring, writing(SpeedSample?) }
     @Published private(set) var speedPhase: SpeedPhase = .idle
     @Published var speeds = SpeedReport()
     @Published var liveSpeeds = SpeedReport()
@@ -131,9 +136,12 @@ struct Activity: Identifiable {
 
     func setDestination(_ url: URL) {
         guard !running else { return }
+        let resolved = url.resolvingSymlinksInPath()
+        if paused && output == resolved { return }
+        plan = nil
         clearWrite()
         destinationLost = false
-        output = url.resolvingSymlinksInPath()
+        output = resolved
         updateSpace()
         if attempted { reset() }
         testSpeed(missingOnly:true)
@@ -155,6 +163,7 @@ struct Activity: Identifiable {
     private func read(_ load: @escaping () throws -> Catalog) {
         scan?.cancel()
         clearRead()
+        plan = nil
         sourceState = .reading
         let token = UUID()
         generation = token
@@ -187,7 +196,7 @@ struct Activity: Identifiable {
     }
 
     private func reset() {
-        session = nil; phase = .idle
+        session = nil; plan = nil; phase = .idle
         active = nil; recent = []; issues = catalog.issues
         copied = 0; existing = 0; failed = 0; bytes = 0
     }
@@ -215,6 +224,8 @@ struct Activity: Identifiable {
             row.problem = true
             if final { failed += 1; issues.append(item.name + " — " + message) }
             recent.insert(row,at:0)
+        case .checkpointError(let reason):
+            issues.append("Couldn’t save resume progress on this Mac — " + reason)
         case .retry:
             recent.removeAll { $0.problem }
             if !stopping { phase = .retrying }
@@ -254,6 +265,7 @@ struct Activity: Identifiable {
         // A destination-only probe uses the default sample even during a source scan.
         let waitingForScan = scanning
         let snapshot = canTestRead ? catalog : Catalog()
+        let lookup = target == .both && canTestBoth && !attempted && plan == nil && snapshot.sourceID != nil
         let sourceURL = source?.url, destination = output
         let measureRead = target != .write && (!missingOnly || speeds.read == nil)
         let measureWrite = target != .read && (!missingOnly || speeds.write == nil)
@@ -261,8 +273,28 @@ struct Activity: Identifiable {
         speedJob = Task {
             var result = speeds
             do {
+                try Task.checkCancellation()
+                var sample = snapshot
+                if lookup, let destination {
+                    speedPhase = .restoring
+                    let load = Task.detached(priority:.userInitiated) { [stateRoot] in
+                        let folder = try BackupFolder(destination,source:sourceURL)
+                        return try ResumePlan.load(snapshot,folder:folder,state:stateRoot)
+                    }
+                    let found = try await withTaskCancellationHandler {
+                        try await load.value
+                    } onCancel: { load.cancel() }
+                    try Task.checkCancellation()
+                    plan = found
+                    if let found, found.restored {
+                        restoreCounts(found)
+                        phase = .stopped
+                        sample = Catalog(items:found.pending + found.retry)
+                    }
+                }
                 if measureRead {
-                    result.read = try await SpeedCheck.read(snapshot)
+                    speedPhase = .reading
+                    result.read = try await SpeedCheck.read(sample)
                     try Task.checkCancellation()
                 }
                 if target != .read, let destination {
@@ -273,7 +305,7 @@ struct Activity: Identifiable {
                     try Task.checkCancellation()
                     if measureWrite {
                         speedPhase = .writing(result.read)
-                        result.write = try await SpeedCheck.write(snapshot,destination:folder)
+                        result.write = try await SpeedCheck.write(sample,destination:folder)
                         try Task.checkCancellation()
                     }
                     speedError = nil
@@ -292,8 +324,17 @@ struct Activity: Identifiable {
         }
     }
 
+    private func restoreCounts(_ saved: ResumePlan) {
+        copied = saved.copied
+        existing = saved.existing
+        bytes = saved.bytes
+        failed = saved.issues.count
+        issues = catalog.issues + saved.issues
+    }
+
     func run() {
         guard canStart, let output, let source else { return }
+        let prepared = plan
         let resuming = paused
         if !resuming { reset() }
         phase = resuming ? .resuming : .preparing
@@ -314,12 +355,18 @@ struct Activity: Identifiable {
                 if let session {
                     backup = session
                 } else {
-                    let prepare = Task.detached { try Destination(output,source:source.url) }
-                    let destination = try await withTaskCancellationHandler {
+                    let prepare = Task.detached { [stateRoot] in
+                        let destination = try Destination(output,source:source.url,receiptRoot:stateRoot)
+                        let queue = try prepared ?? ResumePlan.load(snapshot,folder:destination.validated,state:stateRoot)
+                        return (destination,queue)
+                    }
+                    let (destination,queue) = try await withTaskCancellationHandler {
                         try await prepare.value
                     } onCancel: { prepare.cancel() }
                     try Task.checkCancellation()
-                    backup = Backup(catalog:snapshot,destination:destination) { [weak self] in self?.event($0) }
+                    if let queue, queue.restored { restoreCounts(queue) }
+                    plan = nil
+                    backup = Backup(catalog:snapshot,destination:destination,plan:queue) { [weak self] in self?.event($0) }
                     session = backup
                 }
                 phase = .copying
@@ -344,6 +391,7 @@ struct Activity: Identifiable {
     }
 
     private func disconnected() {
+        plan = nil
         session = nil
         if paused { phase = .interrupted }
         stop()

@@ -40,9 +40,11 @@ struct Media: Identifiable {
     let input: Input
     var receipt: String? = nil
     var modificationDate: Date? = nil
+    var resumeKey: String? = nil
 }
 
 struct Catalog {
+    var sourceID: String?
     var items: [Media] = []
     var issues: [String] = []
     var videos = 0
@@ -55,8 +57,9 @@ struct Catalog {
     }
 
     static func disk(_ root: URL) throws -> Catalog {
-        var result = Catalog()
-        let keys: Set<URLResourceKey> = [.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.creationDateKey,.contentModificationDateKey]
+        let volume = try? root.resourceValues(forKeys:[.volumeUUIDStringKey]).volumeUUIDString
+        var result = Catalog(sourceID:"disk:" + (volume ?? "") + ":" + root.standardizedFileURL.path)
+        let keys: Set<URLResourceKey> = [.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.creationDateKey,.contentModificationDateKey,.attributeModificationDateKey]
         guard let sequence = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles,.skipsPackageDescendants], errorHandler: { url, error in
                 result.issues.append(url.path + " — " + error.localizedDescription)
@@ -71,26 +74,30 @@ struct Catalog {
             do {
                 let v = try url.resourceValues(forKeys: keys)
                 guard v.isRegularFile == true, v.isSymbolicLink != true else { continue }
+                let times = [v.creationDate,v.contentModificationDate,v.attributeModificationDate]
+                let fields = [url.path,String(v.fileSize ?? 0)] + times.map { $0.map { String($0.timeIntervalSince1970) } ?? "" }
+                let key = Data(SHA256.hash(data:Data(fields.joined(separator:"\0").utf8))).base64EncodedString()
                 result.add(Media(id: result.items.count, name: url.lastPathComponent, kind: kind,
                     bytes: Int64(v.fileSize ?? 0), date: [v.creationDate,v.contentModificationDate].compactMap { $0 }.min(),
-                    input: .file(url), modificationDate: v.contentModificationDate))
+                    input: .file(url), modificationDate: v.contentModificationDate, resumeKey:v.contentModificationDate == nil ? nil : key))
             } catch { result.issues.append(url.path + " — " + error.localizedDescription) }
         }
         return result
     }
 
     static func camera(_ objects: [ICCameraItem], device: String?) throws -> Catalog {
-        var result = Catalog()
+        var result = Catalog(sourceID:device.flatMap { $0.isEmpty ? nil : "camera:" + $0 })
         var seen = Set<String>()
         for object in objects {
             try Task.checkCancellation()
             guard let file = object as? ICCameraFile, let name = file.name, let kind = Kind.detect(name) else { continue }
-            let date = file.fileCreationDate ?? file.fileModificationDate
+            let date = file.fileCreationDate ?? file.fileModificationDate ?? file.creationDate ?? file.modificationDate
             var item = Media(id: result.items.count, name: name, kind: kind, bytes: max(0,file.fileSize),
                              date: date, input: .camera(file))
             if let device, !device.isEmpty, let date, item.bytes > 0 {
                 let fields = [device, file.parentFolder?.name ?? "", name, String(date.timeIntervalSince1970), String(item.bytes)]
                 let key = SHA256.hash(data: Data(fields.joined(separator:"\0").utf8)).hex
+                item.resumeKey = key + (file.fileModificationDate.map { "-" + String($0.timeIntervalSince1970) } ?? "")
                 if seen.insert(key).inserted { item.receipt = key }
             }
             result.add(item)

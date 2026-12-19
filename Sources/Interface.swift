@@ -22,7 +22,7 @@ struct Interface: View {
 
     func deviceRow(_ device: Device) -> some View {
         let selected = device.id == model.source?.id
-        return Button { model.select(device) } label: {
+        return Button { if !selected || !model.paused { model.select(device) } } label: {
             HStack(spacing:10) {
                 Image(systemName:device.icon).frame(width:20).font(.system(size:17,weight:.medium))
                 Text(device.name).lineLimit(1).font(.system(size:13,weight:.medium))
@@ -237,9 +237,15 @@ struct Interface: View {
             if model.rows.isEmpty {
                 VStack(spacing:7) {
                     Image(systemName:"photo.on.rectangle.angled").font(.system(size:25,weight:.light)).foregroundStyle(ink)
-                    Text("Photos and videos will appear here").font(.headline)
-                    Text("You’ll see the progress of each file as it’s checked or copied.")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if model.recovered {
+                        Text(model.nextFile == nil ? "No files left to copy" : "Up next").font(.headline)
+                        Text(model.nextFile ?? "Click Resume Backup to finish.")
+                            .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    } else {
+                        Text("Photos and videos will appear here").font(.headline)
+                        Text("You’ll see the progress of each file as it’s checked or copied.")
+                            .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).background(card,in:RoundedRectangle(cornerRadius:14))
             } else {
                 ScrollView {

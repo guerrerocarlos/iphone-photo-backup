@@ -16,6 +16,7 @@ import UniformTypeIdentifiers
         try verifyShortcut(work)
         try await verifyDatedFolders(work)
         try await verifyStopResume(work)
+        try await verifyDurableResume(work)
         verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
@@ -562,5 +563,127 @@ extension Tests {
         model.deviceLost(phone.id)
         precondition(model.guidance.heading == "Reconnect the source" && model.source == nil)
         print("Sidebar guidance for device discovery, access, scans, speed warnings, backup, issues and disconnects passed")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyDurableResume(_ work: URL) async throws {
+        let fm = FileManager.default
+        let target = work.appending(path:"ResumeDestination")
+        let state = work.appending(path:"ResumeState")
+        let other = work.appending(path:"DifferentDestination")
+        for dir in [target,other] { try fm.createDirectory(at:dir,withIntermediateDirectories:false) }
+        let lock = NSLock()
+        var attempts = [Int]()
+        var blocked: Transfer?
+        func phone(_ ids: [Int]) -> Model {
+            let model = Model(stateRoot:state)
+            model.source = Device(id:UUID().uuidString,name:"Phone",icon:"iphone")
+            model.catalog = Catalog(sourceID:"camera:example")
+            for (position,id) in ids.enumerated() {
+                model.catalog.add(Media(id:position,name:"Photo-\(id).jpg",kind:.photo,bytes:4,date:nil,input:.custom { path, transfer in
+                    let count = lock.withLock {
+                        attempts.append(id)
+                        return attempts.filter { $0 == id }.count
+                    }
+                    if id == 1 && count == 1 { throw Problem("Retry after the other files") }
+                    if id == 3 && count == 1 || id == 1 && count == 2 {
+                        try Data([1]).write(to:path)
+                        lock.withLock { blocked = transfer }
+                        return
+                    }
+                    try Data([1,2,3,4]).write(to:path)
+                    transfer.finish(.success(nil))
+                },receipt:"file-\(id)",resumeKey:"file-\(id)"))
+            }
+            return model
+        }
+        func wait(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition() {
+                precondition(ContinuousClock.now < deadline, "Restore timed out")
+                try await Task.sleep(for:.milliseconds(10))
+            }
+        }
+        var first: Model? = phone([0,1,2,3,4])
+        first!.setDestination(target)
+        try await wait { !first!.testing }
+        precondition(first!.canStart && !first!.recovered)
+        first!.run()
+        try await wait { lock.withLock { blocked != nil } }
+        first!.stop()
+        try await wait { !first!.running }
+        precondition(first!.done == 2 && first!.issues.isEmpty)
+        first!.setDestination(target)
+        precondition(first!.paused && first!.done == 2 && !first!.testing)
+        first!.deviceLost(first!.source!.id)
+        first = nil
+        lock.withLock { blocked = nil }
+
+        let second = phone([4,0,5,3,1,2])
+        second.setDestination(other)
+        try await wait { !second.testing }
+        precondition(second.done == 0 && !second.recovered)
+        second.setDestination(target)
+        try await wait { !second.testing }
+        precondition(second.recovered && second.done == 2 && second.copied == 2 && second.bytes == 8)
+        precondition(second.canStart && second.total == 6 && second.status == "Saved progress found")
+        precondition(second.nextFile == "Photo-3.jpg")
+        second.run()
+        try await wait { lock.withLock { blocked != nil } }
+        precondition(second.phase == .retrying && second.done == 5)
+        precondition(second.rows.map(\.name) == ["Photo-1.jpg","Photo-5.jpg","Photo-4.jpg","Photo-3.jpg"])
+        precondition(lock.withLock { attempts == [0,1,2,3,3,4,5,1] })
+        second.deviceLost(target.path)
+        try await wait { !second.running }
+        lock.withLock { blocked = nil }
+
+        let third = phone([5,4,3,2,1,0])
+        third.setDestination(target)
+        try await wait { !third.testing }
+        precondition(third.recovered && third.done == 5)
+        third.run()
+        try await wait { !third.running }
+        precondition(third.done == 6 && third.copied == 6 && third.issues.isEmpty && third.rows.count == 1)
+        precondition(lock.withLock { attempts == [0,1,2,3,3,4,5,1,1] })
+        let again = phone([0,1,2,3,4,5])
+        again.setDestination(target)
+        try await wait { !again.testing }
+        precondition(!again.recovered && again.done == 0)
+        print("Restart, reordering, destination change, added photos, disconnection during retry and exact resumed queue passed")
+
+        // A folder scan can change order. Only unchanged source/target pairs qualify.
+        let source = work.appending(path:"ResumeCard")
+        try fm.createDirectory(at:source,withIntermediateDirectories:false)
+        for i in 0..<5 { try Data([1,2,3,4]).write(to:source.appending(path:"Card-\(i).jpg")) }
+        let catalog = try Catalog.disk(source)
+        let folder = try BackupFolder(other,source:source)
+        let dest = try Destination(other,source:source,receiptRoot:state)
+        var plan = try ResumePlan.load(catalog,folder:folder,state:state)!
+        try plan.begin()
+        var saved = [URL]()
+        for item in catalog.items.prefix(4) {
+            let copy = try await dest.copyResult(item,timeout:.seconds(1),meter:TransferMeter()) { _,_ in }
+            try plan.record(item,result:copy)
+            saved.append(copy.target)
+        }
+        let check = try ResumePlan.load(Catalog.disk(source),folder:folder,state:state)!
+        precondition(check.copied == 4 && check.pending.count == 1)
+        try fm.removeItem(at:saved[0])
+        try Data([4,3,2,1]).write(to:saved[1])
+        try Data([8,8,8,8]).write(to:source.appending(path:catalog.items[2].name),options:.atomic)
+        let restored = try ResumePlan.load(Catalog.disk(source),folder:folder,state:state)!
+        precondition(restored.copied == 1 && restored.pending.count == 4)
+        precondition(restored.pending.first?.name == catalog.items.last?.name)
+        precondition(!restored.pending.contains { $0.name == catalog.items[3].name })
+        var duplicate = try Catalog.disk(source)
+        duplicate.items.append(catalog.items[3])
+        let ambiguous = try ResumePlan.load(duplicate,folder:folder,state:state)!
+        precondition(ambiguous.copied == 0 && ambiguous.pending.count == duplicate.items.count)
+        try plan.missed(catalog.items[4],finalError:"Unreadable")
+        let withFailure = try ResumePlan.load(Catalog.disk(source),folder:folder,state:state)!
+        precondition(withFailure.pending.count == 3 && withFailure.issues.count == 1 && withFailure.retry.isEmpty)
+        try plan.finish()
+        print("Missing destination, same-size edits, changed source, ambiguous identity and first pending file passed")
     }
 }

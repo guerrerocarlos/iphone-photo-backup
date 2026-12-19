@@ -26,7 +26,7 @@ extension Model {
         }
         if sourceState == .disconnected && !testing {
             return .init("Source disconnected", "cable.connector", "Reconnect the source",
-                         "Select the source again and use the same backup folder. Matching files will be skipped.")
+                         "Select the source again and use the same backup folder. Saved progress will load automatically.")
         }
         if sourceState == .locked && phase != .complete {
             return .init("Waiting for access", "lock", "Unlock your device",
@@ -34,7 +34,7 @@ extension Model {
         }
         if destinationLost && !testing {
             return .init("Destination disconnected", "externaldrive.badge.exclamationmark", "Reconnect the drive",
-                         "Choose the same backup folder again. The next backup will check the files already there.")
+                         "Choose the same backup folder again. The app will look for saved progress.")
         }
         switch phase {
         case .preparing:
@@ -56,6 +56,9 @@ extension Model {
         case .reading:
             return .init("Testing read speed…", "speedometer", "Testing the source",
                          "The app reads a small sample. You can review the speed below before starting a backup.")
+        case .restoring:
+            return .init("Looking for saved progress…", "clock.arrow.circlepath", "Restoring the queue",
+                         "The app matches this source and folder to your last unfinished backup.")
         case .validating:
             return .init("Checking backup folder…", "folder", "Checking the destination",
                          "The app checks that it can write to this folder and that it’s outside the source.")
@@ -67,6 +70,10 @@ extension Model {
         if speedError != nil {
             return .init("Check the destination", "exclamationmark.triangle", "Check the backup folder",
                          "See Drive Speed for details. Choose a writable folder outside the source, then test again.")
+        }
+        if recovered {
+            return .init("Saved progress found", "play.circle", "Continue your backup",
+                         "Click Resume Backup to continue with the remaining files. An interrupted file starts over.")
         }
         if paused {
             return .init("Backup stopped", "pause.circle", "Resume when ready",

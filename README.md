@@ -51,7 +51,7 @@ Use **Test Read** once the source scan finds a photo or video, even before choos
 
 **Test Both** measures source read and destination write in MB/s. It reads up to 8 MiB from the largest listed photo or video and writes the same amount of random data to a temporary file on the backup drive. The write includes a flush and excludes data preparation. The test leaves your media untouched. Speeds are estimates and can vary with caching, device latency and other activity.
 
-If either speed is below 10 MB/s, check the cables, try a direct USB port and click **Test Both**. If you disconnect a device, reselect it after reconnecting and restart the backup. You can still click **Start Backup** to proceed at the available speed. A slow result alone cannot identify a faulty cable.
+If either speed is below 10 MB/s, check the cables, try a direct USB port and click **Test Both**. If you disconnect a device, reselect it after reconnecting and choose the same backup folder to look for saved progress. You can still click **Start Backup** to proceed at the available speed. A slow result alone cannot identify a faulty cable.
 
 During backup, **Drive Speed** shows a rolling five-second average for reads and writes, refreshed twice per second. For folders, these are the bytes read from the source and accepted by the destination. For cameras and phones, the app estimates rates using Image Capture progress and the growing temporary file. Some devices report both together or in bursts, so rates can match or briefly drop to zero.
 
@@ -65,14 +65,18 @@ Click **Stop** beside the progress bar to cancel the current transfer. The app d
 
 Click **Resume Backup** with the same source and destination still selected to continue from the interrupted file. That file starts over. Completed files stay counted and the live speed average starts fresh.
 
-Refreshing the source, changing either selection, disconnecting a drive or quitting the app clears the in-memory queue. To continue after that, select the same source and destination folder and click **Start Backup** or **Back Up Again**. The app checks existing copies and skips matches. Use this method if the files have changed since you stopped.
+After a refresh, disconnect or app restart, select the same source and backup folder on this Mac. When **Saved progress found** appears, check the count and **Up next** filename, then click **Resume Backup**. The app restores the original queue order, copied and matched counts, and pending retries. It includes new files it finds on the source.
+
+The app stores progress for unfinished backups in `~/Library/Application Support/iPhone Photos Backup/Resume/`. Restoring requires a fresh source listing and a quick metadata check of saved copies. It skips unchanged files without reading their contents. Missing or changed copies and items without a reliable unique identity go through normal verification. For an interrupted backup started before 1.0.7 or without saved progress, start again with the same destination to check existing files.
+
+After completion, **Back Up Again** does a full comparison. Use it if you want to recheck file contents, including changes that file size, timestamps and file identity cannot detect.
 
 ## Verification and retries
 
 - A transfer with no progress for 60 seconds gives way to the next file. Failed items get one more attempt, one at a time, after the first pass.
 - Each transfer uses a private staging folder on the destination. The app checks file size when available and computes SHA-256. For disk sources it also compares the hash of the source stream with the staged copy.
 - Within each dated folder, matching content under the same name is reused. Different content gets a suffix such as `IMG_0123__2.HEIC`. Existing files are never overwritten.
-- For devices with stable identifiers, local receipts associate the device and file details with a saved name, size and hash. The app rechecks that hash before skipping a download. Without a matching receipt it may need to transfer the file again to compare contents. Receipts live in `~/Library/Application Support/iPhone Photos Backup/Receipts/` on this Mac.
+- For devices with stable identifiers, local receipts associate the device and file details with a saved name, size and hash. During a full comparison the app rechecks that hash before skipping a download. Without a matching receipt it may need to transfer the file again to compare contents. Receipts live in `~/Library/Application Support/iPhone Photos Backup/Receipts/` on this Mac.
 
 ## Build and test
 
