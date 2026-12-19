@@ -1,0 +1,215 @@
+import SwiftUI
+
+func sizeText(_ n: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount:n,countStyle:.file)
+}
+
+struct Activity: Identifiable {
+    let id: Int
+    let name: String
+    let kind: Kind
+    let size: Int64
+    var bytes: Int64 = 0
+    var status: String = "Copying"
+    var problem = false
+    init(_ item: Media) {
+        id = item.id; name = item.name; kind = item.kind; size = item.bytes
+    }
+}
+
+@MainActor final class Model: ObservableObject {
+    let devices = Devices()
+    @Published var source: Device?
+    @Published var output: URL?
+    @Published var space: Int64?
+    @Published var scanning = false
+    @Published var catalog = Catalog()
+    @Published var workers = 2
+    @Published var status = "Select a device to start"
+    @Published var running = false
+    @Published var stopping = false
+    @Published var attempted = false
+    @Published var showIssues = false
+    private(set) var active = [Int:Activity]()
+    private(set) var recent = [Activity]()
+    private(set) var issues = [String]()
+    private(set) var copied = 0, existing = 0, failed = 0
+    private(set) var bytes: Int64 = 0
+    private var scan: Task<Catalog, Error>?
+    private var job: Task<Void,Never>?
+    private var generation = UUID()
+    private var lastUpdate = ContinuousClock.now
+    private var activity: NSObjectProtocol?
+    private var stopReason = "Stopped"
+    var done: Int { copied + existing }
+    var total: Int { catalog.items.count }
+    var fraction: Double { total == 0 ? 0 : Double(done)/Double(total) }
+    var canStart: Bool { source != nil && !running && !scanning && total > 0 && output != nil }
+    var rows: [Activity] { active.values.sorted { $0.id < $1.id } + recent }
+    var summary: String { "\(copied) copied   ·   \(existing) already saved   ·   \(failed) failed" }
+
+    func start() {
+        devices.didLose = { [weak self] key in
+            guard let self else { return }
+            func affected(_ url: URL?) -> Bool {
+                guard let path = url?.path else { return false }
+                return path == key || path.hasPrefix(key+"/")
+            }
+            if self.source?.id == key || affected(self.source?.url) {
+                self.stop("Source disconnected")
+                self.generation = UUID()
+                self.scan?.cancel()
+                self.scanning = false
+                self.source = nil
+                self.status = "Source disconnected"
+            }
+            if affected(self.output) {
+                self.stop("Destination disconnected")
+                self.output = nil; self.space = nil
+                self.status = "Destination disconnected"
+            }
+        }
+        devices.status = { [weak self] text in
+            guard let self, !self.running else { return }
+            self.status = text
+        }
+        devices.didCatalog = { [weak self] items,id in
+            guard let self, self.source?.camera != nil, !self.running else { return }
+            self.read { try Catalog.camera(items,device:id) }
+        }
+        devices.start()
+    }
+
+    func choose(input: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = !input
+        panel.allowsMultipleSelection = false
+        panel.title = input ? "Select a source folder" : "Choose a backup folder"
+        panel.message = input ? "Include photos and videos from subfolders." : "Choose a folder outside the source. Originals stay on the device."
+        panel.prompt = input ? "Select" : "Use Folder"
+        if !input { panel.directoryURL = output }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if input { select(Device(id:"folder",name:url.lastPathComponent,icon:"folder",url:url)) }
+        else {
+            output = url.resolvingSymlinksInPath()
+            updateSpace()
+            if attempted { reset(); status = "Ready to back up" }
+        }
+    }
+
+    func select(_ device: Device) {
+        guard !running else { return }
+        generation = UUID()
+        scan?.cancel()
+        catalog = Catalog()
+        reset()
+        source = device
+        workers = device.camera == nil ? 4 : 2
+        scanning = true
+        status = device.camera == nil ? "Finding photos and videos…" : "Reading device library…"
+        devices.open(device.camera)
+        if let url = device.url { read { try Catalog.disk(url) } }
+    }
+
+    private func read(_ load: @escaping () throws -> Catalog) {
+        scan?.cancel()
+        let token = UUID()
+        generation = token
+        let task = Task.detached(priority:.userInitiated) { try load() }
+        scan = task
+        Task {
+            let result = await task.result
+            guard token == generation else { return }
+            scanning = false
+            switch result {
+            case .success(let catalog):
+                self.catalog = catalog
+                issues = catalog.issues
+                status = total > 0 ? "Ready to back up" : "No photos or videos found"
+            case .failure(let error): status = error.localizedDescription
+            }
+        }
+    }
+
+    private func updateSpace() {
+        let url = output
+        space = nil
+        Task {
+            let value = await Task.detached {
+                try? url?.resourceValues(forKeys:[.volumeAvailableCapacityKey]).volumeAvailableCapacity
+            }.value
+            if output == url { space = value.map(Int64.init) }
+        }
+    }
+
+    private func reset() {
+        attempted = false
+        active = [:]; recent = []; issues = catalog.issues
+        copied = 0; existing = 0; failed = 0; bytes = 0
+    }
+
+    func event(_ event: Event) {
+        switch event {
+        case .began(let item,_): active[item.id] = Activity(item)
+        case .progress(let id,let n,let checking):
+            active[id]?.bytes = n
+            active[id]?.status = checking ? "Checking" : "Copying"
+        case .finished(let item,let created):
+            if created { copied += 1 } else { existing += 1 }
+            bytes += item.bytes
+            var row = active.removeValue(forKey:item.id) ?? Activity(item)
+            row.status = created ? "Copied" : "Already saved"
+            recent.insert(row,at:0)
+        case .failed(let item,let message,let final):
+            var row = active.removeValue(forKey:item.id) ?? Activity(item)
+            row.status = final ? "Failed" : "Retry queued"
+            row.problem = true
+            if final { failed += 1; issues.append(item.name + " — " + message) }
+            recent.insert(row,at:0)
+        case .retry:
+            recent.removeAll { $0.problem }
+            status = "Retrying one at a time"
+        }
+        if recent.count > 20 { recent.removeLast() }
+        if ContinuousClock.now - lastUpdate > .milliseconds(90) {
+            lastUpdate = .now
+            objectWillChange.send()
+        }
+    }
+
+    func run() {
+        guard canStart, let output, let source else { return }
+        reset()
+        attempted = true; running = true; stopping = false
+        status = "Backing up"
+        activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"Backing up photos and videos")
+        let snapshot = catalog, concurrency = workers
+        job = Task {
+            defer {
+                if let activity { ProcessInfo.processInfo.endActivity(activity) }
+                activity = nil
+                job = nil
+                active = [:]
+                running = false; stopping = false
+                updateSpace()
+            }
+            do {
+                let destination = try await Task.detached { try Destination(output,source:source.url) }.value
+                let backup = Backup(catalog:snapshot,destination:destination,workers:concurrency) { [weak self] in self?.event($0) }
+                try await backup.run()
+                try Task.checkCancellation()
+                status = issues.isEmpty ? "Backup complete" : "Finished with issues"
+            } catch {
+                status = Task.isCancelled ? stopReason : "Backup interrupted"
+                if !Task.isCancelled { issues.append(error.localizedDescription); showIssues = true }
+            }
+        }
+    }
+
+    func stop(_ reason: String = "Backup stopped") {
+        guard running else { return }
+        stopping = true; status = "Stopping…"; stopReason = reason; job?.cancel()
+    }
+}

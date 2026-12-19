@@ -1,0 +1,101 @@
+import Foundation
+
+@main struct Tests {
+    @MainActor static func main() async throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at:work) }
+        let root = work.appendingPathComponent("Card")
+        let folder = root.appendingPathComponent("DCIM")
+        let target = work.appendingPathComponent("Backup")
+        for dir in [folder,target] { try fm.createDirectory(at:dir,withIntermediateDirectories:true) }
+        try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
+        try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
+        try Data(repeating:77,count:8_400_000).write(to:folder.appendingPathComponent("IMG_01.MOV"))
+        try Data([0]).write(to:folder.appendingPathComponent("IMG_01.AAE"))
+        try fm.createSymbolicLink(at:root.appendingPathComponent("fake.JPG"),withDestinationURL:folder.appendingPathComponent("IMG_01.HEIC"))
+        let catalog = try Catalog.disk(root)
+        precondition(catalog.items.count == 3 && catalog.videos == 1)
+        precondition(Kind.detect("../x.mov") == nil && Kind.detect("frame.RAF") == .photo)
+        do { _ = try Destination(folder,source:root); fatalError("Recursive backup") } catch {}
+        let dest = try Destination(target,source:root)
+        for pass in 0...1 {
+            var created = 0, found = 0
+            try await Backup(catalog:catalog,destination:dest,workers:4) { event in
+                switch event {
+                case .finished(_,let added): if added { created += 1 } else { found += 1 }
+                case .failed(_,let e,_): fatalError(e)
+                default: break
+                }
+            }.run()
+            precondition(created == (pass == 0 ? 3 : 0) && found == 3-created)
+        }
+        let names = try fm.contentsOfDirectory(atPath:target.path)
+        precondition(Set(names) == ["IMG_01.HEIC","IMG_01__2.HEIC","IMG_01.MOV"])
+        precondition(fm.contentsEqual(atPath:folder.appendingPathComponent("IMG_01.MOV").path,andPath:target.appendingPathComponent("IMG_01.MOV").path))
+        print("Photo and video discovery, concurrent duplicate names, byte verification and repeat backup passed")
+
+        let state = work.appendingPathComponent("state")
+        var reads = 0
+        let camera = Media(id:9,name:"Camera.JPG",kind:.photo,bytes:2,date:nil,input:.custom { file, transfer in
+            reads += 1
+            try Data([9,8]).write(to:file)
+            transfer.finish(.success(nil))
+        },receipt:"test-object")
+        for pass in 0...2 {
+            let vault = try Destination(target,source:nil,receiptRoot:state)
+            if pass == 2 { try Data([1,0]).write(to:target.appendingPathComponent(camera.name)) }
+            let created = try await vault.copy(camera,timeout:.seconds(1)) { _,_ in }
+            precondition(created == (pass != 1))
+        }
+        precondition(reads == 2)
+        let restored = try Data(contentsOf:target.appendingPathComponent("Camera__2.JPG"))
+        precondition(restored == Data([9,8]))
+        let moving = Media(id:10,name:"Long.MOV",kind:.video,bytes:8,date:nil,input:.custom { file, transfer in
+            for i in 1...8 {
+                try Data(repeating:1,count:i).write(to:file)
+                Thread.sleep(forTimeInterval:0.06)
+            }
+            transfer.finish(.success(nil))
+        })
+        let moved = try await dest.copy(moving,timeout:.milliseconds(200)) { _,_ in }
+        precondition(moved)
+        print("Verified receipts skip a repeat download, changed copies recover, progressing videos outlive the idle timeout")
+
+        var plan = Catalog()
+        let lock = NSLock()
+        var attempts = [Int:Int]()
+        var pending: Transfer?
+        for i in 0..<8 {
+            plan.add(Media(id:i,name:"Test-\(i).mov",kind:.video,bytes:2,date:nil,input:.custom { file, transfer in
+                let attempt = lock.withLock { attempts[i,default:0] += 1; return attempts[i]! }
+                if i == 0 { lock.withLock { pending = transfer }; return }
+                if i == 1 && attempt == 1 { throw Problem("Transient failure") }
+                try Data(i == 2 ? [1] : [3,4]).write(to:file)
+                transfer.finish(.success(nil))
+                transfer.finish(.failure(Problem("Duplicate completion")))
+            }))
+        }
+        var finished = 0, errors = 0, live = 0, peak = 0
+        try await Backup(catalog:plan,destination:dest,workers:3,timeout:.milliseconds(120)) { event in
+            switch event {
+            case .began: live += 1; peak = max(peak,live)
+            case .finished: live -= 1; finished += 1
+            case .failed(_,_,let final): live -= 1; if final { errors += 1 }
+            default: break
+            }
+        }.run()
+        pending?.finish(.success(nil))
+        precondition(peak <= 3 && peak > 1 && live == 0 && finished == 6 && errors == 2)
+        precondition(attempts[0] == 2 && attempts[1] == 2 && attempts[2] == 2)
+        var hung = Catalog()
+        hung.add(plan.items[0])
+        let task = Task { try await Backup(catalog:hung,destination:dest,workers:2) { _ in }.run() }
+        try await Task.sleep(for:.milliseconds(40))
+        task.cancel()
+        do { try await task.value; fatalError("Cancellation ignored") } catch is CancellationError {}
+        let files = try fm.contentsOfDirectory(atPath:target.path)
+        precondition(!files.contains { $0.hasPrefix(".ipb-") || $0=="Test-0.mov" || $0=="Test-2.mov" })
+        print("Worker cap, timeout, serial retry, short download, double callback, cancellation and partial cleanup passed")
+    }
+}

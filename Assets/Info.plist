@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>iPhone Photos Backup</string>
+  <key>CFBundleDisplayName</key><string>iPhone Photos Backup</string>
+  <key>CFBundleExecutable</key><string>iPhonePhotosBackup</string>
+  <key>CFBundleIdentifier</key><string>com.carlosguerrero.iphone-photo-backup</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSCameraUsageDescription</key><string>Read photos and videos from connected cameras and iPhones for backup.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>Read original photos and videos and write copies to your chosen backup drive.</string>
+</dict>
+</plist>

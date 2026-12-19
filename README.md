@@ -1,0 +1,39 @@
+# iPhone Photos Backup
+
+Copy photos and videos from an iPhone, iPad, camera, SD card or folder to a drive on your Mac. The app uses macOS Image Capture and the filesystem directly. All transfers stay local and the app leaves the source files in place.
+
+[Download for Apple Silicon](https://github.com/guerrerocarlos/iphone-photo-backup/releases/latest/download/iPhone-Photos-Backup-arm64.dmg) · [Releases and SHA-256 checksums](https://github.com/guerrerocarlos/iphone-photo-backup/releases) · [Setup guide](https://carlosguerrero.com/app/iphone-photo-backup)
+
+Requires macOS 14 or later on Apple Silicon. Drag the app from the disk image into Applications. The build is ad hoc signed and has no Apple notarization. macOS may block first launch.
+
+![Sample backup showing active photo and video transfers](Assets/Preview.webp)
+
+## Back up a device
+
+1. Connect your iPhone by cable, unlock it and tap **Trust** if prompted. Keep it unlocked during the backup.
+2. Select the device in **Sources**. Large libraries can take a while to appear. You can also select a mounted drive or choose a folder to scan its subfolders.
+3. Choose a destination folder on a separate drive. Click **Start Backup**. The default is two workers for cameras and phones and four for folders. You can select one to eight. Try one if the device has trouble with concurrent requests.
+4. Check the counts for copied, already saved and failed files. The percentage counts successfully saved or matched items. Review any issues and verify your backup before deleting originals yourself.
+
+The app copies the photos and videos that the device makes available to macOS. An iCloud-only original may be missing. Live Photo images and movies are separate files when the phone exposes both. Albums, edit sidecars and library databases are outside the backup. Folder scans skip hidden files, symlinks and package contents.
+
+## Resume an interrupted backup
+
+Reconnect the device, select the **same destination folder** and click **Start Backup** or **Back Up Again**. Refresh the source first if its contents have changed. Completed files are checked again. A partially transferred file starts over. Restarting a backup is manual.
+
+- A transfer with no progress for 60 seconds gives way to the next file. Failed items get one more attempt, one at a time, after the first pass.
+- Each transfer uses a private staging folder on the destination. The app checks file size when available and computes SHA-256. For disk sources it also compares the hash of the source stream with the staged copy.
+- Files share a single destination folder. Matching content under the same name is reused. Different content gets a suffix such as `IMG_0123__2.HEIC`. Existing files are never overwritten.
+- For devices with stable identifiers, local receipts associate the device and file details with a saved name, size and hash. The app rechecks that hash before skipping a download. Without a matching receipt it may need to transfer the file again to compare contents. Receipts live in `~/Library/Application Support/iPhone Photos Backup/Receipts/` on this Mac.
+
+## Build and test
+
+Use a recent Swift toolchain and macOS SDK on an Apple Silicon Mac. No third-party libraries are required.
+
+```sh
+./test.sh
+./build.sh --dmg
+open "dist/iPhone Photos Backup.app"
+```
+
+The test suite uses temporary folders and simulated device callbacks. For a hardware check, use a trusted phone with a known photo and video, interrupt a transfer, rerun into the same folder and verify the saved files. Run `Scripts/preview.sh` to render the interface with example data.
