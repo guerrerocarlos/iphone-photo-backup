@@ -30,13 +30,17 @@ struct Activity: Identifiable {
     @Published var stopping = false
     @Published var attempted = false
     @Published var showIssues = false
-    enum SpeedPhase: Equatable { case idle, reading, writing(SpeedSample) }
+    enum SpeedTarget { case read, write, both }
+    enum SpeedPhase: Equatable { case idle, reading, writing(SpeedSample?) }
     @Published private(set) var speedPhase: SpeedPhase = .idle
-    @Published var speeds: SpeedReport?
+    @Published var speeds = SpeedReport()
     @Published private(set) var speedError: String?
     private var speedJob: Task<Void,Never>?
     var testing: Bool { speedPhase != .idle }
-    var canStart: Bool { canTest && speeds != nil && speedError == nil }
+    var canTestRead: Bool { source != nil && !running && !testing && !scanning && total > 0 }
+    var canTestWrite: Bool { output != nil && !running && !testing }
+    var canTestBoth: Bool { canTestRead && canTestWrite }
+    var canStart: Bool { canTestBoth && speeds.read != nil && speeds.write != nil && speedError == nil }
     private(set) var active = [Int:Activity]()
     private(set) var recent = [Activity]()
     private(set) var issues = [String]()
@@ -51,7 +55,6 @@ struct Activity: Identifiable {
     var done: Int { copied + existing }
     var total: Int { catalog.items.count }
     var fraction: Double { total == 0 ? 0 : Double(done)/Double(total) }
-    var canTest: Bool { source != nil && !running && !testing && !scanning && total > 0 && output != nil }
     var rows: [Activity] { active.values.sorted { $0.id < $1.id } + recent }
     var summary: String { "\(copied) copied   ·   \(existing) already saved   ·   \(failed) failed" }
 
@@ -64,7 +67,7 @@ struct Activity: Identifiable {
             }
             if self.source?.id == key || affected(self.source?.url) {
                 self.stop("Source disconnected")
-                self.clearSpeed()
+                self.clearRead()
                 self.generation = UUID()
                 self.scan?.cancel()
                 self.scanning = false
@@ -73,7 +76,7 @@ struct Activity: Identifiable {
             }
             if affected(self.output) {
                 self.stop("Destination disconnected")
-                self.clearSpeed()
+                self.clearWrite()
                 self.output = nil; self.space = nil
                 self.status = "Destination disconnected"
             }
@@ -106,18 +109,18 @@ struct Activity: Identifiable {
 
     func setDestination(_ url: URL) {
         guard !running else { return }
-        clearSpeed()
+        clearWrite()
         output = url.resolvingSymlinksInPath()
         updateSpace()
         if attempted { reset(); status = "Ready to back up" }
-        testSpeed()
+        testSpeed(missingOnly:true)
     }
 
     func select(_ device: Device) {
         guard !running else { return }
         generation = UUID()
         scan?.cancel()
-        clearSpeed()
+        clearRead()
         catalog = Catalog()
         reset()
         source = device
@@ -130,7 +133,7 @@ struct Activity: Identifiable {
 
     private func read(_ load: @escaping () throws -> Catalog) {
         scan?.cancel()
-        clearSpeed()
+        clearRead()
         scanning = true
         let token = UUID()
         generation = token
@@ -145,7 +148,7 @@ struct Activity: Identifiable {
                 self.catalog = catalog
                 issues = catalog.issues
                 status = total > 0 ? "Ready to back up" : "No photos or videos found"
-                testSpeed()
+                testSpeed(missingOnly:true)
             case .failure(let error): status = error.localizedDescription
             }
         }
@@ -203,37 +206,63 @@ struct Activity: Identifiable {
         speedPhase = .idle
     }
 
-    private func clearSpeed() {
+    private func clearRead() {
         cancelSpeedTest()
-        speeds = nil
+        speeds.read = nil
         speedError = nil
     }
 
-    typealias Check = @MainActor (Catalog, BackupFolder, @escaping @MainActor (SpeedSample) -> Void) async throws -> SpeedReport
+    private func clearWrite() {
+        cancelSpeedTest()
+        speeds.write = nil
+        speedError = nil
+    }
 
-    func testSpeed(check: @escaping Check = SpeedCheck.run) {
-        guard canTest, let output, let source else { return }
-        let snapshot = catalog
-        speedPhase = .reading
+    func testSpeed(_ target: SpeedTarget = .both, missingOnly: Bool = false) {
+        switch target {
+        case .read: guard canTestRead else { return }
+        case .write: guard canTestWrite else { return }
+        case .both: guard canTestBoth else { return }
+        }
+
+        // A destination-only probe uses the default sample even during a source scan.
+        let waitingForScan = scanning
+        let snapshot = canTestRead ? catalog : Catalog()
+        let sourceURL = source?.url, destination = output
+        let measureRead = target != .write && (!missingOnly || speeds.read == nil)
+        let measureWrite = target != .read && (!missingOnly || speeds.write == nil)
+        speedPhase = measureRead ? .reading : .writing(speeds.read)
         speedJob = Task {
+            var result = speeds
             do {
-                let folder = try await Task.detached { try BackupFolder(output, source:source.url) }.value
-                try Task.checkCancellation()
-                let result = try await check(snapshot, folder) { [weak self] read in
-                    guard !Task.isCancelled else { return }
-                    self?.speedPhase = .writing(read)
+                if measureRead {
+                    result.read = try await SpeedCheck.read(snapshot)
+                    try Task.checkCancellation()
                 }
-                try Task.checkCancellation()
+                if target != .read, let destination {
+                    // Validate the pair even when reusing a standalone write result.
+                    let folder = try await Task.detached {
+                        try BackupFolder(destination,source:sourceURL)
+                    }.value
+                    try Task.checkCancellation()
+                    if measureWrite {
+                        speedPhase = .writing(result.read)
+                        result.write = try await SpeedCheck.write(snapshot,destination:folder)
+                        try Task.checkCancellation()
+                    }
+                    speedError = nil
+                }
                 speeds = result
-                speedError = nil
             } catch {
-                // A replacement selection may already have its own test in flight.
                 guard !Task.isCancelled else { return }
-                speeds = nil
+                result.write = nil
+                speeds = result
                 speedError = error.localizedDescription
             }
             speedPhase = .idle
             speedJob = nil
+            // The source catalog may have arrived during a standalone write test.
+            if waitingForScan && canTestBoth && speedError == nil { testSpeed(missingOnly:true) }
         }
     }
 

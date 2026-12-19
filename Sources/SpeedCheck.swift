@@ -33,14 +33,14 @@ enum SpeedSample: Equatable {
 }
 
 struct SpeedReport {
-    let read: SpeedSample
-    let write: SpeedSample
+    var read: SpeedSample?
+    var write: SpeedSample?
 
     var warning: String? {
-        if read.slow && write.slow { return "Both connections seem slow" }
-        if read.slow { return "Source reads seem slow" }
-        if write.slow { return "Destination writes seem slow" }
-        if read.rate == nil || write.rate == nil { return "Speed check incomplete" }
+        if read?.slow == true && write?.slow == true { return "Both connections seem slow" }
+        if read?.slow == true { return "Source reads seem slow" }
+        if write?.slow == true { return "Destination writes seem slow" }
+        if [read, write].compactMap({ $0 }).contains(where: { $0.rate == nil }) { return "Speed check incomplete" }
         return nil
     }
 }
@@ -68,12 +68,11 @@ enum SpeedCheck {
         return result ?? .unavailable
     }
 
-    static func run(_ catalog: Catalog, destination: BackupFolder,
-                    writing: @escaping @MainActor (SpeedSample) -> Void) async throws -> SpeedReport {
+    static func read(_ catalog: Catalog) async throws -> SpeedSample {
         try Task.checkCancellation()
         let item = catalog.items.max { $0.bytes < $1.bytes }
         let size = Int(min(Int64(limit), max(0, item?.bytes ?? 0)))
-        let read = try await sample { finish in
+        return try await sample { finish in
             guard let item, size > 0 else { finish(.unavailable); return }
             switch item.input {
             case .camera(let file):
@@ -97,10 +96,13 @@ enum SpeedCheck {
             case .custom: finish(.unavailable)
             }
         }
+    }
+
+    static func write(_ catalog: Catalog, destination: BackupFolder) async throws -> SpeedSample {
         try Task.checkCancellation()
-        await writing(read)
-        let write = try await sample { finish in
-            let count = size == 0 ? limit : size
+        let largest = catalog.items.max { $0.bytes < $1.bytes }?.bytes ?? 0
+        let count = largest > 0 ? Int(min(Int64(limit), largest)) : limit
+        return try await sample { finish in
             var data = Data(count:count)
             data.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, count) }
             try destination.check()
@@ -122,6 +124,5 @@ enum SpeedCheck {
             }
             finish(.measured(bytes:count, seconds:seconds))
         }
-        return SpeedReport(read:read, write:write)
     }
 }

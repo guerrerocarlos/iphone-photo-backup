@@ -106,16 +106,15 @@ extension Tests {
     @MainActor static func verifySpeedCheck(_ catalog: Catalog, dest: Destination, source: URL) async throws {
         let fm = FileManager.default
         let folder = try BackupFolder(dest.root, source:source)
-        var intermediate: SpeedSample?
-        let report = try await SpeedCheck.run(catalog, destination:folder) { intermediate = $0 }
-        precondition(intermediate == report.read)
+        let report = SpeedReport(read:try await SpeedCheck.read(catalog),
+                                 write:try await SpeedCheck.write(catalog,destination:folder))
         guard case .measured(let n, _) = report.read, case .measured(let m, _) = report.write else {
             fatalError("Expected two measurements: \(report)")
         }
         precondition(n == SpeedCheck.limit && m == n)
         let remaining = try fm.contentsOfDirectory(atPath:dest.root.path)
         precondition(remaining.isEmpty)
-        print("Measured \(n) bytes each way: read \(report.read.label), write \(report.write.label), scratch cleaned up")
+        print("Measured \(n) bytes each way: read \(report.read!.label), write \(report.write!.label), scratch cleaned up")
 
         let fast = SpeedSample.measured(bytes:2_000_000, seconds:0.2)
         let slow = SpeedSample.measured(bytes:2_000_000, seconds:1)
@@ -144,55 +143,77 @@ extension Tests {
                 try await Task.sleep(for:.milliseconds(10))
             }
         }
+        precondition(model.canTestRead && !model.canTestWrite && !model.canTestBoth)
+        model.testSpeed(.write)
+        precondition(!model.testing)
+        model.testSpeed(.read)
+        try await waitFor { !model.testing }
+        let sourceOnly = model.speeds.read
+        precondition(sourceOnly?.rate != nil && model.speeds.write == nil && !model.canStart)
+        precondition(SpeedReport(read:fast).warning == nil && SpeedReport(write:slow).warning != nil)
+
         model.setDestination(output)
         precondition(model.testing && !model.canStart)
         model.run()
         precondition(!model.running)
         try await waitFor { !model.testing }
-        precondition(model.canStart && !model.attempted && model.speeds?.read.rate != nil)
-
-        model.testSpeed { _,_,writing in
-            writing(slow)
-            return SpeedReport(read:slow,write:fast)
-        }
+        precondition(model.canStart && !model.attempted && model.speeds.read == sourceOnly)
+        let firstWrite = model.speeds.write
+        model.testSpeed(.read)
         try await waitFor { !model.testing }
-        precondition(model.speeds?.read == slow && model.canStart)
-        model.testSpeed { _,_,writing in
-            writing(fast)
-            try await Task.sleep(for:.seconds(2))
-            return SpeedReport(read:fast,write:slow)
-        }
-        try await waitFor { model.speedPhase == .writing(fast) }
+        precondition(model.speeds.write == firstWrite && model.canStart)
+        let lastRead = model.speeds.read
+        model.testSpeed(.write)
         model.cancelSpeedTest()
-        precondition(model.canStart && model.speeds?.read == slow)
-        model.testSpeed { _,_,_ in SpeedReport(read:fast,write:fast) }
+        precondition(model.canStart && model.speeds.write == firstWrite)
+        model.testSpeed(.write)
+        try await waitFor { !model.testing }
+        precondition(model.speeds.read == lastRead && model.canStart)
+        model.testSpeed()
         try await waitFor { !model.testing }
         let before = try fm.contentsOfDirectory(atPath:output.path)
-        precondition(before.isEmpty && !model.attempted && model.speeds?.warning == nil)
+        precondition(before.isEmpty && !model.attempted && model.canStart)
 
         model.run()
-        precondition(model.running && !model.canTest && model.speeds?.read == fast)
-        model.testSpeed { _,_,_ in fatalError("Test overlapped backup") }
+        precondition(model.running && !model.canTestRead && !model.canTestWrite && !model.canTestBoth)
+        model.testSpeed(.read)
+        precondition(!model.testing)
         try await waitFor { !model.running }
-        precondition(model.copied == 3 && model.issues.isEmpty && model.speeds?.read == fast)
-        model.testSpeed { _,_,_ in SpeedReport(read:.unavailable, write:fast) }
+        precondition(model.copied == 3 && model.issues.isEmpty && model.speeds.read != nil)
+        model.testSpeed(.write)
         try await waitFor { !model.testing }
-        precondition(model.canStart && model.copied == 3 && model.rows.count == 3 && model.speeds?.warning != nil)
+        precondition(model.canStart && model.copied == 3 && model.rows.count == 3)
         model.run()
         try await waitFor { !model.running }
         precondition(model.existing == 3 && model.copied == 0 && model.issues.isEmpty)
 
+        let retained = model.speeds.read
         model.setDestination(source)
-        precondition(model.speeds == nil)
+        precondition(model.speeds.read == retained && model.speeds.write == nil)
         try await waitFor { !model.testing }
         precondition(model.speedError != nil && !model.canStart)
+        model.testSpeed(.read)
+        try await waitFor { !model.testing }
+        precondition(model.speedError != nil && !model.canStart)
+
         let other = Model()
+        precondition(!other.canTestRead && !other.canTestWrite)
         other.setDestination(output)
-        precondition(!other.testing)
+        precondition(!other.testing && other.canTestWrite && !other.canTestRead)
+        other.testSpeed(.write)
+        try await waitFor { !other.testing }
+        let destinationOnly = other.speeds.write
+        guard case .measured(let count, _) = destinationOnly else { fatalError("No standalone write") }
+        precondition(count == SpeedCheck.limit && other.speeds.read == nil && !other.canStart)
+        let after = try fm.contentsOfDirectory(atPath:output.path)
+        precondition(after.count == 3 && !after.contains { $0.hasPrefix(".ipb-") })
         other.select(Device(id:"test",name:"Test",icon:"folder",url:source))
         try await waitFor { !other.scanning && !other.testing }
-        precondition(other.canStart && !other.attempted && other.speeds?.write.rate != nil)
-        print("Drive Speed automatic checks in either selection order, retest, cancel, manual start, history and invalidation passed")
+        precondition(other.canStart && !other.attempted && other.speeds.write == destinationOnly)
+        other.select(Device(id:"nested",name:"Parent",icon:"folder",url:output.deletingLastPathComponent()))
+        try await waitFor { !other.scanning && !other.testing }
+        precondition(!other.canStart && other.speedError != nil)
+        print("Standalone read and write, automatic pairing, invalid destinations, retest, cancel and backup history passed")
     }
 }
 

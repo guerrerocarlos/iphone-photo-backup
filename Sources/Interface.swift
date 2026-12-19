@@ -105,41 +105,47 @@ struct Interface: View {
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
 
+    private var currentRead: SpeedSample? {
+        if case .writing(let read) = model.speedPhase { return read }
+        return model.speeds.read
+    }
+
+    private var testingWrite: Bool {
+        if case .writing = model.speedPhase { return true }
+        return false
+    }
+
     var driveSpeed: some View {
         VStack(alignment:.leading,spacing:9) {
-            HStack(spacing:18) {
-                Label("Drive Speed",systemImage:"speedometer")
-                    .font(.headline).foregroundStyle(.primary,ink)
-                Divider().frame(height:32)
-                switch model.speedPhase {
-                case .reading:
-                    speedMetric("Source read", nil, testing:true)
-                    speedMetric("Destination write", nil, testing:false)
-                case .writing(let read):
-                    speedMetric("Source read", read, testing:false)
-                    speedMetric("Destination write", nil, testing:true)
-                case .idle:
-                    speedMetric("Source read", model.speeds?.read, testing:false)
-                    speedMetric("Destination write", model.speeds?.write, testing:false)
+            HStack(spacing:12) {
+                VStack(alignment:.leading,spacing:6) {
+                    Label("Drive Speed",systemImage:"speedometer").font(.headline).foregroundStyle(.primary,ink)
+                    if model.testing {
+                        Button("Cancel Test") { model.cancelSpeedTest() }
+                    } else {
+                        Button("Test Both") { model.testSpeed() }.disabled(!model.canTestBoth)
+                            .help("Measure both speeds without starting a backup.")
+                    }
                 }
-                if model.testing {
-                    Button("Cancel Test") { model.cancelSpeedTest() }
-                } else {
-                    Button(model.speeds == nil ? "Run Test" : "Test Again") { model.testSpeed() }
-                        .disabled(!model.canTest)
-                        .help("Measure both speeds without starting a backup.")
-                }
+                Divider().frame(height:38)
+                speedMetric("Source read", currentRead, testing:model.speedPhase == .reading)
+                Button("Test Read") { model.testSpeed(.read) }.disabled(!model.canTestRead)
+                    .help("Read a sample from a source photo or video. No destination needed.")
+                Divider().frame(height:38)
+                speedMetric("Destination write", model.speeds.write, testing:testingWrite)
+                Button("Test Write") { model.testSpeed(.write) }.disabled(!model.canTestWrite)
+                    .help("Write a temporary sample in the backup folder. No source needed.")
             }
             if !model.testing {
                 if let error = model.speedError {
                     Label(error,systemImage:"exclamationmark.triangle").foregroundStyle(.orange).font(.callout)
-                } else if let speeds = model.speeds, let warning = speeds.warning {
-                    let advice = speeds.read == .unavailable && !speeds.write.slow
+                } else if let warning = model.speeds.warning {
+                    let advice = model.speeds.read == .unavailable && model.speeds.write?.slow != true
                         ? "This source may not support sample reads."
                         : "Check the cables, try a direct USB port and test again."
                     Label(warning + ". " + advice,systemImage:"exclamationmark.triangle.fill")
                         .font(.callout).foregroundStyle(.orange)
-                } else if model.speeds?.read.small == true {
+                } else if model.speeds.read?.small == true || model.speeds.write?.small == true {
                     Text("Small sample. Speeds may vary with larger files.").font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -152,7 +158,7 @@ struct Interface: View {
         if !model.attempted && !model.running {
             if model.testing { return "Testing drive speeds…" }
             if model.speedError != nil { return "Check the destination" }
-            if model.canTest && !model.canStart { return "Speed test canceled" }
+            if model.canTestBoth && !model.canStart { return "Speed test canceled" }
         }
         return model.status
     }
@@ -230,7 +236,9 @@ struct Interface: View {
                          model.testing ? "Review the results below before starting your backup." :
                          model.speedError != nil ? "Check the message below or choose another backup folder." :
                          model.canStart ? "Review the speeds below, then click Start Backup." :
-                         model.canTest ? "Run a speed test below before starting your backup." :
+                         model.canTestBoth ? "Run a speed test below before starting your backup." :
+                         model.source == nil && model.output != nil ? "Choose a source to back up, or test the destination below." :
+                         model.canTestRead && model.output == nil ? "Choose a backup folder or test the source below." :
                          "Select a source and choose a backup folder.").foregroundStyle(.secondary)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).background(card,in:RoundedRectangle(cornerRadius:14))
             } else {
