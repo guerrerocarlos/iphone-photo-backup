@@ -1,4 +1,7 @@
 import Foundation
+import ImageIO
+import AVFoundation
+import UniformTypeIdentifiers
 
 @main struct Tests {
     @MainActor static func main() async throws {
@@ -10,6 +13,7 @@ import Foundation
         let target = work.appendingPathComponent("Backup")
         for dir in [folder,target] { try fm.createDirectory(at:dir,withIntermediateDirectories:true) }
         try verifyShortcut(work)
+        try await verifyDatedFolders(work)
         verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
@@ -33,9 +37,12 @@ import Foundation
             }.run()
             precondition(created == (pass == 0 ? 3 : 0) && found == 3-created)
         }
-        let names = try fm.contentsOfDirectory(atPath:target.path)
-        precondition(Set(names) == ["IMG_01.HEIC","IMG_01__2.HEIC","IMG_01.MOV"])
-        precondition(fm.contentsEqual(atPath:folder.appendingPathComponent("IMG_01.MOV").path,andPath:target.appendingPathComponent("IMG_01.MOV").path))
+        let day = CaptureDay.timestamp(catalog.items[0].date)!
+        let photos = try day.folder(under:target,name:"IMG_01.HEIC",create:false)!
+        let movies = try day.folder(under:target,name:"IMG_01.MOV",create:false)!
+        let names = try fm.contentsOfDirectory(atPath:photos.path)
+        precondition(Set(names) == ["IMG_01.HEIC","IMG_01__2.HEIC"])
+        precondition(fm.contentsEqual(atPath:folder.appendingPathComponent("IMG_01.MOV").path,andPath:movies.appendingPathComponent("IMG_01.MOV").path))
         print("Photo and video discovery, duplicate names, byte verification and repeat backup passed")
 
         let state = work.appendingPathComponent("state")
@@ -47,12 +54,12 @@ import Foundation
         },receipt:"test-object")
         for pass in 0...2 {
             let vault = try Destination(target,source:nil,receiptRoot:state)
-            if pass == 2 { try Data([1,0]).write(to:target.appendingPathComponent(camera.name)) }
+            if pass == 2 { try Data([1,0]).write(to:target.appendingPathComponent("0000/000000_JPG/Camera.JPG")) }
             let created = try await vault.copy(camera,timeout:.seconds(1)) { _,_ in }
             precondition(created == (pass != 1))
         }
         precondition(reads == 2)
-        let restored = try Data(contentsOf:target.appendingPathComponent("Camera__2.JPG"))
+        let restored = try Data(contentsOf:target.appendingPathComponent("0000/000000_JPG/Camera__2.JPG"))
         precondition(restored == Data([9,8]))
         let moving = Media(id:10,name:"Long.MOV",kind:.video,bytes:8,date:nil,input:.custom { file, transfer in
             for i in 1...8 {
@@ -103,8 +110,8 @@ import Foundation
         try await Task.sleep(for:.milliseconds(40))
         task.cancel()
         do { try await task.value; fatalError("Cancellation ignored") } catch is CancellationError {}
-        let files = try fm.contentsOfDirectory(atPath:target.path)
-        precondition(!files.contains { $0.hasPrefix(".ipb-") || $0=="Test-0.mov" || $0=="Test-2.mov" })
+        let files = try fm.subpathsOfDirectory(atPath:target.path)
+        precondition(!files.contains { $0.hasPrefix(".ipb-") || $0.hasSuffix("/Test-0.mov") || $0.hasSuffix("/Test-2.mov") })
         print("Sequential transfers, timeout, serial retry, short download, double callback, cancellation and partial cleanup passed")
     }
 }
@@ -213,7 +220,8 @@ extension Tests {
         guard case .measured(let count, _) = destinationOnly else { fatalError("No standalone write") }
         precondition(count == SpeedCheck.limit && other.speeds.read == nil && !other.canStart)
         let after = try fm.contentsOfDirectory(atPath:output.path)
-        precondition(after.count == 3 && !after.contains { $0.hasPrefix(".ipb-") })
+        let saved = try Catalog.disk(output)
+        precondition(saved.items.count == 3 && !after.contains { $0.hasPrefix(".ipb-") })
         other.select(Device(id:"test",name:"Test",icon:"folder",url:source))
         try await waitFor { !other.scanning && !other.testing }
         precondition(other.canStart && !other.attempted && other.speeds.write == destinationOnly)
@@ -307,7 +315,7 @@ extension Tests {
             try await Task.sleep(for:.milliseconds(30))
         }
         precondition(sawLive && model.copied == 1 && model.liveSpeeds.read == nil && model.speeds.read == baseline)
-        let file = target.appendingPathComponent("Growing.mov")
+        let file = target.appendingPathComponent("0000/000000_MOV/Growing.mov")
         let meter = TransferMeter(now:0)
         let copied = Media(id:1,name:"Stream.mov",kind:.video,bytes:2_000_000,date:nil,input:.file(file))
         let stream = try Destination(target,source:nil)
@@ -321,5 +329,108 @@ extension Tests {
         let skipped = skipMeter.sample(now:1)
         precondition(!created && skipped.read?.rate == 0 && skipped.write?.rate == 0)
         print("Live moving averages, partial video progress, verification skips, stall decay and test restoration passed")
+    }
+}
+
+extension Tests {
+    static func verifyDatedFolders(_ work: URL) async throws {
+        let fm = FileManager.default
+        let source = work.appending(path:"Originals")
+        let root = work.appending(path:"Archive")
+        let state = work.appending(path:"DatedReceipts")
+        for url in [source,root] { try fm.createDirectory(at:url,withIntermediateDirectories:false) }
+        let dest = try Destination(root,source:source,receiptRoot:state)
+        precondition(CaptureDay.embedded("2023:02:29 15:34:00") == nil)
+        precondition(CaptureDay.embedded("2024-02-29T23:55:00-11:00")?.digits == "20240229")
+        precondition(CaptureDay(digits:"../12345") == nil)
+        let original = source.appending(path:"Original.jpg")
+        let context = CGContext(data:nil,width:2,height:2,bitsPerComponent:8,bytesPerRow:8,
+                                space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)!
+        let image = CGImageDestinationCreateWithURL(original as CFURL,UTType.jpeg.identifier as CFString,1,nil)!
+        let exif = [kCGImagePropertyExifDateTimeOriginal:"2024:02:29 23:56:43",
+                    kCGImagePropertyExifOffsetTimeOriginal:"-11:00"]
+        CGImageDestinationAddImage(image,context.makeImage()!,[kCGImagePropertyExifDictionary:exif] as CFDictionary)
+        precondition(CGImageDestinationFinalize(image))
+        let data = try Data(contentsOf:original)
+        let local = try Catalog.disk(source).items[0]
+        let added = try await dest.copy(local,timeout:.seconds(2)) { _,_ in }
+        let dated = root.appending(path:"2024/240229_JPG/Original.jpg")
+        precondition(added && fm.contentsEqual(atPath:original.path,andPath:dated.path))
+        let again = try await dest.copy(local,timeout:.seconds(2)) { _,_ in }
+        precondition(!again)
+
+        var reads = 0
+        let camera = Media(id:5,name:"IMG_0001.JpG",kind:.photo,bytes:Int64(data.count),date:.now,input:.custom { file,transfer in
+            reads += 1
+            try data.write(to:file)
+            transfer.finish(.success(nil))
+        },receipt:"sample")
+        let cameraSaved = try await dest.copy(camera,timeout:.seconds(2)) { _,_ in }
+        let second = try Destination(root,source:nil,receiptRoot:state)
+        let cameraAgain = try await second.copy(camera,timeout:.seconds(2)) { _,_ in }
+        let matched = root.appending(path:"2024/240229_JPG/IMG_0001.JpG")
+        precondition(cameraSaved && !cameraAgain && reads == 1 && fm.contentsEqual(atPath:matched.path,andPath:original.path))
+
+        // Reopen a pre-1.0.4 receipt and its flat file without reading the camera again.
+        let journals = state.appending(path:"iPhone Photos Backup/Receipts")
+        let journal = try fm.contentsOfDirectory(at:journals,includingPropertiesForKeys:nil).first!
+        var receipt = try JSONSerialization.jsonObject(with:Data(contentsOf:journal)) as! [String:Any]
+        receipt.removeValue(forKey:"day")
+        try (JSONSerialization.data(withJSONObject:receipt) + Data([10])).write(to:journal)
+        try fm.moveItem(at:matched,to:root.appending(path:camera.name))
+        let previous = try Destination(root,source:nil,receiptRoot:state)
+        let redownloaded = try await previous.copy(camera,timeout:.seconds(2)) { _,_ in }
+        precondition(!redownloaded && reads == 1 && !fm.fileExists(atPath:matched.path))
+
+        let old = root.appending(path:"Legacy.jpg")
+        try data.write(to:old)
+        let legacy = Media(id:6,name:"Legacy.jpg",kind:.photo,bytes:Int64(data.count),date:.now,input:.file(original))
+        let legacyCopied = try await dest.copy(legacy,timeout:.seconds(2)) { _,_ in }
+        precondition(!legacyCopied && fm.fileExists(atPath:old.path) && !fm.fileExists(atPath:dated.deletingLastPathComponent().appending(path:legacy.name).path))
+
+        let movie = source.appending(path:"NewYear.mov")
+        try await makeMovie(at:movie)
+        let video = try Catalog.disk(source).items.first { $0.kind == .video }!
+        let movieSaved = try await dest.copy(video,timeout:.seconds(2)) { _,_ in }
+        let midnight = root.appending(path:"2020/201231_MOV/NewYear.mov")
+        precondition(movieSaved && fm.contentsEqual(atPath:movie.path,andPath:midnight.path))
+
+        let outside = work.appending(path:"Outside")
+        try fm.createDirectory(at:outside,withIntermediateDirectories:false)
+        try fm.createSymbolicLink(at:root.appending(path:"2025"),withDestinationURL:outside)
+        do {
+            _ = try CaptureDay(digits:"20250101")!.folder(under:root,name:"x.mov",create:true)
+            fatalError("Followed a year symlink")
+        } catch is Problem {}
+        let untouched = try fm.contentsOfDirectory(atPath:outside.path)
+        precondition(untouched.isEmpty)
+        print("EXIF capture day, QuickTime local midnight, case preservation, nested receipts, flat backup compatibility and symlink guard passed")
+    }
+}
+
+extension Tests {
+    static func makeMovie(at url: URL) async throws {
+        let writer = try AVAssetWriter(outputURL:url,fileType:.mov)
+        let date = AVMutableMetadataItem()
+        date.identifier = .quickTimeMetadataCreationDate
+        date.dataType = kCMMetadataBaseDataType_UTF8 as String
+        date.value = "2020-12-31T23:59:00-1100" as NSString
+        writer.metadata = [date]
+        let input = AVAssetWriterInput(mediaType:.video, outputSettings:[
+            AVVideoCodecKey:AVVideoCodecType.h264,AVVideoWidthKey:64,AVVideoHeightKey:64
+        ])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput:input,
+            sourcePixelBufferAttributes:[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA,
+                                         kCVPixelBufferWidthKey as String:64,kCVPixelBufferHeightKey as String:64])
+        writer.add(input)
+        precondition(writer.startWriting())
+        writer.startSession(atSourceTime:.zero)
+        var buffer: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil,adaptor.pixelBufferPool!,&buffer)
+        precondition(adaptor.append(buffer!,withPresentationTime:.zero))
+        input.markAsFinished()
+        writer.endSession(atSourceTime:CMTime(value:1,timescale:24))
+        await writer.finishWriting()
+        precondition(writer.status == .completed)
     }
 }

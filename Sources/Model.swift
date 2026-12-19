@@ -99,7 +99,7 @@ struct Activity: Identifiable {
         panel.canCreateDirectories = !input
         panel.allowsMultipleSelection = false
         panel.title = input ? "Select a source folder" : "Choose a backup folder"
-        panel.message = input ? "Include photos and videos from subfolders." : "Choose a folder outside the source. Originals stay on the device."
+        panel.message = input ? "Include photos and videos from subfolders." : "Choose a folder outside the source. Copies are grouped by year, capture day and extension, for example 2026/261219_HEIC."
         panel.prompt = input ? "Select" : "Use Folder"
         if !input { panel.directoryURL = output }
         guard panel.runModal() == .OK, let url = panel.url else { return }

@@ -30,6 +30,19 @@ You can also [download the disk image](https://github.com/guerrerocarlos/iphone-
 
 The app copies the photos and videos that the device makes available to macOS. An iCloud-only original may be missing. Live Photo images and movies are separate files when the phone exposes both. Albums, edit sidecars and library databases are outside the backup. Folder scans skip hidden files, symlinks and package contents.
 
+## How files are organized
+
+New photos and videos go under `YYYY/YYMMDD_EXT/` in the selected backup folder. The folder uses the uppercase extension. The original filename keeps its spelling.
+
+```text
+2026/
+  261219_HEIC/IMG_0123.HEIC
+  261219_MOV/IMG_0123.MOV
+  261220_JPG/IMG_0124.jpg
+```
+
+The app prefers the capture day in EXIF or video metadata, preserving the recorded local day when available. Otherwise it uses the device date or the earlier available file creation or modification date in the Mac’s time zone. Undated files go under `0000/000000_EXT/`. Existing files from older flat backups stay where they are. The app checks matching names and contents there to avoid duplicates.
+
 ## Drive Speed
 
 Use **Test Read** once the source scan finds a photo or video, even before choosing a destination. **Test Write** works as soon as you choose a backup folder, even without a source. It uses an 8 MiB temporary file when no source sample is available. Each button updates just its own result.
@@ -50,7 +63,7 @@ Reconnect the device, select the **same destination folder** and click **Start B
 
 - A transfer with no progress for 60 seconds gives way to the next file. Failed items get one more attempt, one at a time, after the first pass.
 - Each transfer uses a private staging folder on the destination. The app checks file size when available and computes SHA-256. For disk sources it also compares the hash of the source stream with the staged copy.
-- Files share a single destination folder. Matching content under the same name is reused. Different content gets a suffix such as `IMG_0123__2.HEIC`. Existing files are never overwritten.
+- Within each dated folder, matching content under the same name is reused. Different content gets a suffix such as `IMG_0123__2.HEIC`. Existing files are never overwritten.
 - For devices with stable identifiers, local receipts associate the device and file details with a saved name, size and hash. The app rechecks that hash before skipping a download. Without a matching receipt it may need to transfer the file again to compare contents. Receipts live in `~/Library/Application Support/iPhone Photos Backup/Receipts/` on this Mac.
 
 ## Build and test

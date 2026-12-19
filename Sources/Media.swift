@@ -39,6 +39,7 @@ struct Media: Identifiable {
     let date: Date?
     let input: Input
     var receipt: String? = nil
+    var modificationDate: Date? = nil
 }
 
 struct Catalog {
@@ -55,7 +56,7 @@ struct Catalog {
 
     static func disk(_ root: URL) throws -> Catalog {
         var result = Catalog()
-        let keys: Set<URLResourceKey> = [.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.contentModificationDateKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey,.creationDateKey,.contentModificationDateKey]
         guard let sequence = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles,.skipsPackageDescendants], errorHandler: { url, error in
                 result.issues.append(url.path + " — " + error.localizedDescription)
@@ -71,7 +72,8 @@ struct Catalog {
                 let v = try url.resourceValues(forKeys: keys)
                 guard v.isRegularFile == true, v.isSymbolicLink != true else { continue }
                 result.add(Media(id: result.items.count, name: url.lastPathComponent, kind: kind,
-                    bytes: Int64(v.fileSize ?? 0), date: v.contentModificationDate, input: .file(url)))
+                    bytes: Int64(v.fileSize ?? 0), date: [v.creationDate,v.contentModificationDate].compactMap { $0 }.min(),
+                    input: .file(url), modificationDate: v.contentModificationDate))
             } catch { result.issues.append(url.path + " — " + error.localizedDescription) }
         }
         return result

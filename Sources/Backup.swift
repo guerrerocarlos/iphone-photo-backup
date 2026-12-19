@@ -4,6 +4,7 @@ import Darwin
 
 struct Receipt: Codable {
     let file: String
+    let day: String? // Missing in flat backups made before 1.0.4.
     let size: Int64
     let hash: String
     let key: String
@@ -69,9 +70,9 @@ actor Destination {
 
     nonisolated func check() throws { try validated.check() }
 
-    private func record(_ item: Media, target: URL, size: Int64, hash: String) {
+    private func record(_ item: Media, target: URL, day: CaptureDay?, size: Int64, hash: String) {
         guard let key = item.receipt else { return }
-        let receipt = Receipt(file:target.lastPathComponent,size:size,hash:hash,key:key)
+        let receipt = Receipt(file:target.lastPathComponent,day:day?.digits,size:size,hash:hash,key:key)
         receipts[key] = receipt
         guard !journalError else { return }
         do {
@@ -102,14 +103,45 @@ actor Destination {
         return hash.finalize().hex
     }
 
-    private func publish(_ item: Media, staged: URL, size: Int64, hash: String) async throws -> Bool {
-        let name = item.name as NSString
+    private nonisolated static func candidate(_ folder: URL, name: String, suffix: Int) -> URL {
+        let base = name as NSString
+        let filename = suffix == 1 ? name : base.deletingPathExtension+"__"+String(suffix)+"."+base.pathExtension
+        return folder.appendingPathComponent(filename,isDirectory:false)
+    }
+
+    // Check both the original name and any occupied collision slots before recopying.
+    private nonisolated static func match(in folder: URL, name: String, size: Int64,
+                                          digest: () throws -> String) throws -> URL? {
+        var suffix = 1
+        while true {
+            try Task.checkCancellation()
+            let file = candidate(folder,name:name,suffix:suffix)
+            guard FileManager.default.fileExists(atPath:file.path) else { return nil }
+            if (try? Self.size(file)) == size, try digest() == Self.hash(file) { return file }
+            suffix += 1
+        }
+    }
+
+    private func publish(_ item: Media, staged: URL, day: CaptureDay, size: Int64, hash: String) throws -> Bool {
+        try Task.checkCancellation()
+        try check()
+        // Devices without a usable receipt may still match an older flat backup.
+        switch item.input {
+        case .file: break // Checked before streaming.
+        case .camera, .custom:
+            if let old = try Self.match(in:root,name:item.name,size:size,digest:{ hash }) {
+                record(item,target:old,day:nil,size:size,hash:hash)
+                return false
+            }
+        }
+        guard let folder = try day.folder(under:root,name:item.name,create:true) else {
+            throw Problem("Unable to create the dated backup folder.")
+        }
         var suffix = 1
         while true {
             try Task.checkCancellation()
             try check()
-            let filename = suffix == 1 ? item.name : name.deletingPathExtension+"__"+String(suffix)+"."+name.pathExtension
-            let target = root.appendingPathComponent(filename)
+            let target = Self.candidate(folder,name:item.name,suffix:suffix)
             var code = renamex_np(staged.path,target.path,UInt32(RENAME_EXCL)) == 0 ? 0 : errno
             if code == ENOTSUP || code == EINVAL {
                 // Some removable file systems lack exclusive rename. Foundation
@@ -118,12 +150,12 @@ actor Destination {
                 catch CocoaError.fileWriteFileExists { code = EEXIST }
             }
             if code == 0 {
-                record(item,target:target,size:size,hash:hash)
+                record(item,target:target,day:day,size:size,hash:hash)
                 return true
             }
             guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue:code) ?? .EIO) }
             if (try? Self.size(target)) == size, try Self.hash(target) == hash {
-                record(item,target:target,size:size,hash:hash)
+                record(item,target:target,day:day,size:size,hash:hash)
                 return false
             }
             suffix += 1
@@ -132,16 +164,32 @@ actor Destination {
 
     nonisolated func copy(_ item: Media, timeout: Duration, meter: TransferMeter = TransferMeter(), update: @escaping (Int64,Bool) -> Void) async throws -> Bool {
         try check()
+        guard Kind.detect(item.name) != nil else { throw Problem("Invalid media name.") }
+        var sourceDay: CaptureDay?
         if case .file(let source) = item.input {
-            let target = root.appendingPathComponent(item.name)
-            if (try? Self.size(target)) == item.bytes, (try? Self.size(source)) == item.bytes {
-                update(0,true)
-                if try Self.hash(source) == Self.hash(target) { return false }
+            let day = try await CaptureDay.resolve(item,file:source)
+            sourceDay = day
+            if (try? Self.size(source)) == item.bytes {
+                var sourceHash: String?
+                let dated = try day.folder(under:root,name:item.name,create:false)
+                for folder in [dated,root].compactMap({ $0 }) {
+                    let found = try Self.match(in:folder,name:item.name,size:item.bytes) {
+                        if let sourceHash { return sourceHash }
+                        update(0,true)
+                        let value = try Self.hash(source)
+                        sourceHash = value
+                        return value
+                    }
+                    if found != nil { return false }
+                }
             }
         }
         if let key = item.receipt, let r = await receipts[key], r.size == item.bytes {
-            let existing = root.appendingPathComponent(r.file)
-            if (try? Self.size(existing)) == r.size {
+            let folder: URL?
+            if let digits = r.day {
+                folder = try CaptureDay(digits:digits)?.folder(under:root,name:r.file,create:false)
+            } else { folder = root }
+            if let existing = folder?.appendingPathComponent(r.file), (try? Self.size(existing)) == r.size {
                 update(0,true)
                 if try Self.hash(existing) == r.hash { return false }
             }
@@ -162,8 +210,11 @@ actor Destination {
         update(size,true)
         let hash = try Self.hash(file)
         if let originalHash, hash != originalHash { throw Problem("File verification failed.") }
-        if let date = item.date { try? fm.setAttributes([.modificationDate:date,.creationDate:date],ofItemAtPath:file.path) }
-        return try await publish(item,staged:file,size:size,hash:hash)
+        if let date = item.date { try? fm.setAttributes([.modificationDate:item.modificationDate ?? date,.creationDate:date],ofItemAtPath:file.path) }
+        let day: CaptureDay
+        if let sourceDay { day = sourceDay }
+        else { day = try await CaptureDay.resolve(item,file:file) }
+        return try await publish(item,staged:file,day:day,size:size,hash:hash)
     }
 }
 
