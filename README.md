@@ -20,6 +20,12 @@ You can also [download the disk image](https://github.com/guerrerocarlos/iphone-
 
 ![Sample backup showing one active movie transfer and live speeds](Assets/Preview.webp)
 
+## Version and updates
+
+The installed version appears at the bottom of **Sources**. The app checks the latest stable GitHub release at launch and hourly while open. A blue badge shows a newer version when one is available. Click the version to see release details, open GitHub, or check again. You can also choose **iPhone Photos Backup → Check for Updates…**.
+
+The check sends no backup or device information. It never installs an update or interrupts a transfer. Offline backups work normally. Homebrew installations show the upgrade command when an update is available.
+
 ## Back up a device
 
 1. Connect your iPhone by cable, unlock it and tap **Trust** if prompted. Keep it unlocked during the backup.

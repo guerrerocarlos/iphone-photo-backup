@@ -14,6 +14,8 @@ private struct Eyebrow: View {
 struct Interface: View {
     @ObservedObject var model: Model
     @ObservedObject var devices: Devices
+    let releases: ReleaseCheck
+    let homebrew: Bool
     @Environment(\.colorScheme) var scheme
     @State private var keyboardNavigation = false
     @State private var keyMonitor: Any?
@@ -64,6 +66,7 @@ struct Interface: View {
                 Text(guide.detail)
                     .font(.system(size:12)).foregroundStyle(.secondary).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
             }.padding(10).accessibilityElement(children:.combine)
+            VersionFooter(releases:releases,homebrew:homebrew).padding(.horizontal,8)
         }.padding(.horizontal,14).padding(.vertical,22).frame(width:225).background(card)
     }
 
@@ -309,5 +312,69 @@ struct Interface: View {
                     HStack { Spacer(); Button("Done") { model.showIssues = false }.keyboardShortcut(.defaultAction) }
                 }.padding(24).frame(width:540,height:360)
             }
+    }
+}
+
+private struct VersionFooter: View {
+    @ObservedObject var releases: ReleaseCheck
+    let homebrew: Bool
+
+    var body: some View {
+        VStack(spacing:12) {
+            Divider()
+            Button {
+                releases.showingDetails = true
+            } label: {
+                HStack(spacing:6) {
+                    Text("v" + releases.version).monospacedDigit().foregroundStyle(.secondary)
+                    Spacer(minLength:0)
+                    if let tag = releases.update {
+                        Label(tag + " available",systemImage:"arrow.up.circle.fill")
+                            .fontWeight(.semibold).foregroundStyle(ink)
+                            .padding(.horizontal,7).padding(.vertical,4)
+                            .background(ink.opacity(0.11),in:Capsule())
+                    } else {
+                        Image(systemName:"info.circle").foregroundStyle(.secondary)
+                    }
+                }.font(.caption).frame(minHeight:24).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .help("Installed version " + releases.version + ". View GitHub releases or check for updates.")
+                .popover(isPresented:$releases.showingDetails,arrowEdge:.bottom) { details }
+        }
+    }
+
+    private var details: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("iPhone Photos Backup").font(.headline)
+            Text("Installed version " + releases.version).foregroundStyle(.secondary)
+            if let tag = releases.update {
+                Label(tag + " is available",systemImage:"arrow.up.circle.fill")
+                    .font(.headline).foregroundStyle(ink)
+                if homebrew {
+                    Text("After your backup finishes, quit the app and run this command in Terminal.")
+                    Text("brew upgrade guerrerocarlos/tap/iphone-photo-backup")
+                        .font(.system(.caption,design:.monospaced)).textSelection(.enabled)
+                }
+            }
+            switch releases.status {
+            case .checking:
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Checking GitHub Releases…")
+                }
+            case .unavailable:
+                Text("Couldn’t check GitHub Releases. Try again later.").foregroundStyle(.secondary)
+            case .checked where releases.update == nil:
+                Label("You’re up to date",systemImage:"checkmark.circle")
+            default: EmptyView()
+            }
+            Divider()
+            HStack {
+                Link("View on GitHub",destination:releases.releaseURL)
+                Spacer()
+                Button("Check Again") { Task { await releases.check() } }
+                    .disabled(releases.status == .checking)
+            }
+        }.fixedSize(horizontal:false,vertical:true).padding(18).frame(width:310)
     }
 }

@@ -30,7 +30,8 @@ import SwiftUI
         let size = NSSize(width:1010,height:675)
         let window = NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
         window.title = "iPhone Photos Backup"
-        let view = NSHostingView(rootView:Interface(model:m,devices:m.devices))
+        let version = try String(contentsOfFile:"VERSION",encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
+        let view = NSHostingView(rootView:Interface(model:m,devices:m.devices,releases:ReleaseCheck(version:version),homebrew:false))
         window.contentView = view
         window.setContentSize(size)
         window.layoutIfNeeded()

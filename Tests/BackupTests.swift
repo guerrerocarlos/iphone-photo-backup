@@ -12,6 +12,7 @@ import UniformTypeIdentifiers
         let folder = root.appendingPathComponent("DCIM")
         let target = work.appendingPathComponent("Backup")
         for dir in [folder,target] { try fm.createDirectory(at:dir,withIntermediateDirectories:true) }
+        try await verifyReleaseChecks()
         verifyGuidance(work)
         try verifyShortcut(work)
         try await verifyDatedFolders(work)
@@ -685,5 +686,40 @@ extension Tests {
         precondition(withFailure.pending.count == 3 && withFailure.issues.count == 1 && withFailure.retry.isEmpty)
         try plan.finish()
         print("Missing destination, same-size edits, changed source, ambiguous identity and first pending file passed")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyReleaseChecks() async throws {
+        let latest = try JSONDecoder().decode(GitHubRelease.self,from:Data(
+            #"{"tag_name":"v1.0.10","draft":false,"prerelease":false}"#.utf8))
+        let before = try latest.newerTag(than:"1.0.9")
+        let same = try latest.newerTag(than:"1.0.10")
+        let after = try latest.newerTag(than:"1.1.0")
+        precondition(before == "v1.0.10" && same == nil && after == nil)
+        for release in [
+            GitHubRelease(tag_name:"v2.0.0",draft:true,prerelease:false),
+            GitHubRelease(tag_name:"v2.0.0",draft:false,prerelease:true),
+            GitHubRelease(tag_name:"v1.0.11-beta",draft:false,prerelease:false),
+            GitHubRelease(tag_name:"v1.0.11/other",draft:false,prerelease:false)
+        ] {
+            do { _ = try release.newerTag(than:"1.0.8"); fatalError("Invalid release accepted") }
+            catch is URLError {}
+        }
+        var calls = 0
+        let checker = ReleaseCheck(version:"1.0.9") {
+            calls += 1
+            if calls == 1 { return latest }
+            if calls == 2 { throw URLError(.notConnectedToInternet) }
+            return GitHubRelease(tag_name:"v1.0.9",draft:false,prerelease:false)
+        }
+        await checker.check()
+        precondition(checker.status == .checked && checker.update == "v1.0.10")
+        precondition(checker.releaseURL.absoluteString == "https://github.com/guerrerocarlos/iphone-photo-backup/releases/tag/v1.0.10")
+        await checker.check()
+        precondition(checker.status == .unavailable && checker.update == "v1.0.10")
+        await checker.check()
+        precondition(checker.status == .checked && checker.update == nil && checker.releaseURL == GitHubRelease.releases)
+        print("GitHub release parsing, numeric versions, draft and preview exclusion, offline recovery and release link passed")
     }
 }
