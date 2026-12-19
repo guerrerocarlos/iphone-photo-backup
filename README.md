@@ -18,14 +18,14 @@ You can also [download the disk image](https://github.com/guerrerocarlos/iphone-
 
 [Releases and SHA-256 checksums](https://github.com/guerrerocarlos/iphone-photo-backup/releases) · [Setup guide](https://carlosguerrero.com/app/iphone-photo-backup)
 
-![Sample backup showing active photo and video transfers](Assets/Preview.webp)
+![Sample backup showing one active movie transfer and live speeds](Assets/Preview.webp)
 
 ## Back up a device
 
 1. Connect your iPhone by cable, unlock it and tap **Trust** if prompted. Keep it unlocked during the backup.
 2. Select the device in **Sources**. Large libraries can take a while to appear. You can also select a mounted drive or choose a folder to scan its subfolders.
 3. Choose a destination folder on a separate drive. Once both sides are ready, **Drive Speed** at the bottom of the window automatically tests any unmeasured connection.
-4. Review the speeds, use **Test Both** if needed, then click **Start Backup** to copy your media. The default is two workers for cameras and phones and four for folders. You can select one to eight. Try one if the device has trouble with concurrent requests.
+4. Review the speeds, use **Test Both** if needed, then click **Start Backup** to copy your media. The app processes one file at a time for all sources. It retries failed transfers after the first pass.
 5. Check the counts for copied, already saved and failed files. The percentage counts successfully saved or matched items. Review any issues and verify your backup before deleting originals yourself.
 
 The app copies the photos and videos that the device makes available to macOS. An iCloud-only original may be missing. Live Photo images and movies are separate files when the phone exposes both. Albums, edit sidecars and library databases are outside the backup. Folder scans skip hidden files, symlinks and package contents.
@@ -38,7 +38,9 @@ Use **Test Read** once the source scan finds a photo or video, even before choos
 
 If either speed is below 10 MB/s, check the cables, try a direct USB port and click **Test Both**. If you disconnect a device, reselect it after reconnecting and restart the backup. You can still click **Start Backup** to proceed at the available speed. A slow result alone cannot identify a faulty cable.
 
-The last measurements stay visible during and after the transfer. You can run another test whenever copying is idle. Canceling a repeat test keeps the previous results. Changing one side clears its measurement and keeps the other result. A speed test never starts a backup or resets the transfer history.
+During backup, **Drive Speed** shows a rolling five-second average for reads and writes, refreshed twice per second. For folders, these are the bytes read from the source and accepted by the destination. For cameras and phones, the app estimates rates using Image Capture progress and the growing temporary file. Some devices report both together or in bursts, so rates can match or briefly drop to zero.
+
+Verification and skipped files add no transfer bytes. Time spent checking files or waiting on a device still affects the average. Retries count the data transferred again. When the backup finishes or stops, the last speed test results return. You can run another test whenever copying is idle. Canceling a repeat test keeps the previous results. Changing one side clears its measurement and keeps the other result. A speed test never starts a backup or resets the transfer history.
 
 Each measurement has a five-second deadline. The panel reports timeouts and unavailable measurements. Some cameras do not support partial reads. If no file size is available, only the 8 MiB write test runs. Samples smaller than 1 MiB are labeled and exempt from the slow-speed warning.
 

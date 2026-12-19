@@ -12,17 +12,17 @@ import SwiftUI
         m.devices.volumes = [Device(id:"drive",name:"Photo Archive",icon:"externaldrive")]
         m.output = URL(fileURLWithPath:"/Volumes/Photo Archive/Camera Roll")
         m.space = 784_000_000_000
-        m.speeds = SpeedReport(read:.measured(bytes:8_000_000,seconds:0.25),
-                               write:.measured(bytes:8_000_000,seconds:0.02))
-        m.attempted = true; m.running = true; m.status = "Backing up"; m.workers = 3
+        m.liveSpeeds = SpeedReport(read:.measured(bytes:143_500_000,seconds:5),
+                               write:.measured(bytes:142_000_000,seconds:5))
+        m.attempted = true; m.running = true; m.status = "Backing up"
         for i in 0..<1840 {
             let video = i % 7 == 0
             let bytes = video ? 143_700_000 : 4_200_000 + (i % 8)*300_000
             let item = Media(id:i,name:"IMG_\(3914+i)."+(video ? "MOV":"HEIC"),
                              kind:video ? .video:.photo,bytes:Int64(bytes),date:nil,input:.custom { _,_ in })
             m.catalog.add(item)
-            if i < 1189 { m.event(.finished(item,i >= 183)) }
-            else if i < 1192 {
+            if i < 1190 { m.event(.finished(item,i >= 183)) }
+            else if i == 1190 {
                 m.event(.began(item,0))
                 m.event(.progress(i,Int64(bytes*(i-1188)/4),false))
             }

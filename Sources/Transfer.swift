@@ -10,12 +10,33 @@ final class Transfer: @unchecked Sendable {
     private var waiter: CheckedContinuation<String?,Error>?
     private var timer: Task<Void,Never>?
     private var handle: Progress?
+    private let meter: TransferMeter
+    private var received: Int64 = 0
     private var current: Int64 = 0
+    private var streaming = false
+    private var observedGrowth = false
     private var expected: Int64 = 0
     private var lastChange = ContinuousClock.now
     private var progressCount: Int64 = 0
     private var path: URL?
     private var report: ((Int64) -> Void)?
+
+    init(meter: TransferMeter) { self.meter = meter }
+
+    // Per-attempt high-water marks prevent duplicate ticks and the final size
+    // reconciliation from counting the same bytes twice. Called under lock.
+    private func observe(read: Int64, written: Int64) {
+        let input = max(received, read), output = max(current, written)
+        guard input > received || output > current else { return }
+        meter.add(read:input - received, written:output - current)
+        received = input
+        current = output
+        lastChange = .now
+    }
+
+    func accountForCompletion(size: Int64) {
+        lock.withLock { observe(read:size, written:size) }
+    }
 
     func run(_ item: Media, in folder: URL, timeout: Duration,
              report: @escaping (Int64) -> Void) async throws -> String? {
@@ -27,7 +48,8 @@ final class Transfer: @unchecked Sendable {
                 lastChange = .now
                 self.report = report
                 expected = item.bytes
-                path = file
+                if case .file = item.input { streaming = true }
+                else { path = file }
                 waiter = continuation
                 timer = Task.detached { [weak self] in
                     while !Task.isCancelled {
@@ -72,14 +94,22 @@ final class Transfer: @unchecked Sendable {
         let length = path.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber }?.int64Value ?? 0
         lock.lock()
         guard !done else { lock.unlock(); return false }
-        if units > progressCount || length > current {
-            progressCount = units
-            current = max(length,current)
-            lastChange = .now
+        if !streaming {
+            if units > progressCount {
+                progressCount = units
+                lastChange = .now
+            }
+            let estimate = fraction.isFinite ? Int64(Double(expected) * min(1,max(0,fraction))) : 0
+            // Image Capture may reserve the full destination length up front.
+            // Until completion, only credit that much when progress confirms it.
+            if length > 0 && length < expected { observedGrowth = true }
+            let reserved = expected > 0 && length >= expected && !observedGrowth
+            let staged = reserved ? estimate : length
+            observe(read:max(staged,estimate), written:staged)
         }
         let expired = ContinuousClock.now - lastChange >= timeout
         let callback = report
-        let bytes = max(current, fraction.isFinite ? Int64(Double(expected) * min(1,max(0,fraction))) : 0)
+        let bytes = received
         lock.unlock()
         if expired { finish(.failure(Problem("No progress before timeout.")), cancel:true); return false }
         callback?(bytes)
@@ -96,9 +126,17 @@ final class Transfer: @unchecked Sendable {
         defer { try? output.close() }
         var hash = SHA256()
         while !finished, let bytes = try input.read(upToCount: 1024*1024), !bytes.isEmpty {
+            let count = Int64(bytes.count)
+            guard lock.withLock({ () -> Bool in
+                guard !done else { return false }
+                observe(read:received + count,written:current)
+                return true
+            }) else { return }
             try output.write(contentsOf: bytes)
+            lock.withLock {
+                if !done { observe(read:received,written:current + count) }
+            }
             hash.update(data:bytes)
-            lock.withLock { current += Int64(bytes.count); lastChange = .now }
         }
         guard !finished else { return }
         try output.synchronize()

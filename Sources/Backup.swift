@@ -44,7 +44,7 @@ struct BackupFolder {
     }
 }
 
-/// Reserve names atomically even when two workers have identically named files.
+/// Reserve names atomically without overwriting existing files.
 /// No file is ever opened for writing outside our private scratch directory.
 actor Destination {
     nonisolated let root: URL
@@ -130,7 +130,7 @@ actor Destination {
         }
     }
 
-    nonisolated func copy(_ item: Media, timeout: Duration, update: @escaping (Int64,Bool) -> Void) async throws -> Bool {
+    nonisolated func copy(_ item: Media, timeout: Duration, meter: TransferMeter = TransferMeter(), update: @escaping (Int64,Bool) -> Void) async throws -> Bool {
         try check()
         if case .file(let source) = item.input {
             let target = root.appendingPathComponent(item.name)
@@ -153,9 +153,11 @@ actor Destination {
         defer { try? fm.removeItem(at:stage) }
         let file = stage.appendingPathComponent(item.name)
         update(0,false)
-        let originalHash = try await Transfer().run(item,in:stage,timeout:timeout) { update($0,false) }
+        let transfer = Transfer(meter:meter)
+        let originalHash = try await transfer.run(item,in:stage,timeout:timeout) { update($0,false) }
         try Task.checkCancellation()
         let size = try Self.size(file)
+        transfer.accountForCompletion(size:size)
         guard item.bytes == 0 || size == item.bytes else { throw Problem("Incomplete transfer.") }
         update(size,true)
         let hash = try Self.hash(file)
@@ -176,14 +178,14 @@ enum Event {
 struct Backup {
     let catalog: Catalog
     let destination: Destination
-    let workers: Int
+    var meter = TransferMeter()
     var timeout: Duration = .seconds(60)
     let emit: @MainActor (Event) -> Void
 
     private func process(_ item: Media, pass: Int) async -> Media? {
         await emit(.began(item,pass))
         do {
-            let created = try await destination.copy(item,timeout:timeout) { bytes, checking in
+            let created = try await destination.copy(item,timeout:timeout,meter:meter) { bytes, checking in
                 Task { @MainActor in emit(.progress(item.id,bytes,checking)) }
             }
             await emit(.finished(item,created))
@@ -200,24 +202,17 @@ struct Backup {
         for pass in 0...1 where !pending.isEmpty {
             try Task.checkCancellation()
             if pass == 1 { await emit(.retry) }
-            // Bound outstanding work as well as active downloads. A serial retry
-            // gives older cameras a chance to recover from concurrent requests.
-            pending = try await withThrowingTaskGroup(of: Media?.self) { group in
-                var retry = [Media]()
-                var iterator = pending.makeIterator()
-                for _ in 0..<(pass == 0 ? max(1,min(8,workers)) : 1) {
-                    if let item = iterator.next() { group.addTask { await process(item,pass:pass) } }
+            var retry = [Media]()
+            for item in pending {
+                try Task.checkCancellation()
+                let failed = await process(item,pass:pass)
+                try Task.checkCancellation()
+                if let failed {
+                    try destination.check()
+                    if pass == 0 { retry.append(failed) }
                 }
-                while let result = try await group.next() {
-                    try Task.checkCancellation()
-                    if let result {
-                        try destination.check()
-                        retry.append(result)
-                    }
-                    if let item = iterator.next() { group.addTask { await process(item,pass:pass) } }
-                }
-                return retry
             }
+            pending = retry
         }
     }
 }

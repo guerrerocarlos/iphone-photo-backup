@@ -10,6 +10,7 @@ import Foundation
         let target = work.appendingPathComponent("Backup")
         for dir in [folder,target] { try fm.createDirectory(at:dir,withIntermediateDirectories:true) }
         try verifyShortcut(work)
+        verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
         try Data(repeating:77,count:8_400_000).write(to:folder.appendingPathComponent("IMG_01.MOV"))
@@ -23,7 +24,7 @@ import Foundation
         try await verifySpeedCheck(catalog, dest:dest, source:root)
         for pass in 0...1 {
             var created = 0, found = 0
-            try await Backup(catalog:catalog,destination:dest,workers:4) { event in
+            try await Backup(catalog:catalog,destination:dest) { event in
                 switch event {
                 case .finished(_,let added): if added { created += 1 } else { found += 1 }
                 case .failed(_,let e,_): fatalError(e)
@@ -35,7 +36,7 @@ import Foundation
         let names = try fm.contentsOfDirectory(atPath:target.path)
         precondition(Set(names) == ["IMG_01.HEIC","IMG_01__2.HEIC","IMG_01.MOV"])
         precondition(fm.contentsEqual(atPath:folder.appendingPathComponent("IMG_01.MOV").path,andPath:target.appendingPathComponent("IMG_01.MOV").path))
-        print("Photo and video discovery, concurrent duplicate names, byte verification and repeat backup passed")
+        print("Photo and video discovery, duplicate names, byte verification and repeat backup passed")
 
         let state = work.appendingPathComponent("state")
         var reads = 0
@@ -60,8 +61,12 @@ import Foundation
             }
             transfer.finish(.success(nil))
         })
-        let moved = try await dest.copy(moving,timeout:.milliseconds(200)) { _,_ in }
+        let meter = TransferMeter(now:0)
+        let moved = try await dest.copy(moving,timeout:.milliseconds(200),meter:meter) { _,_ in }
         precondition(moved)
+        let measured = meter.sample(now:1)
+        precondition(measured.read == .measured(bytes:8,seconds:1) && measured.write == measured.read)
+        try await verifyLiveBackup(target)
         print("Verified receipts skip a repeat download, changed copies recover, progressing videos outlive the idle timeout")
 
         var plan = Catalog()
@@ -78,27 +83,29 @@ import Foundation
                 transfer.finish(.failure(Problem("Duplicate completion")))
             }))
         }
+        var order = [Int]()
         var finished = 0, errors = 0, live = 0, peak = 0
-        try await Backup(catalog:plan,destination:dest,workers:3,timeout:.milliseconds(120)) { event in
+        try await Backup(catalog:plan,destination:dest,timeout:.milliseconds(120)) { event in
             switch event {
-            case .began: live += 1; peak = max(peak,live)
+            case .began(let item,_): order.append(item.id); live += 1; peak = max(peak,live)
             case .finished: live -= 1; finished += 1
             case .failed(_,_,let final): live -= 1; if final { errors += 1 }
             default: break
             }
         }.run()
         pending?.finish(.success(nil))
-        precondition(peak <= 3 && peak > 1 && live == 0 && finished == 6 && errors == 2)
+        precondition(order == Array(0..<8) + [0,1,2])
+        precondition(peak == 1 && live == 0 && finished == 6 && errors == 2)
         precondition(attempts[0] == 2 && attempts[1] == 2 && attempts[2] == 2)
         var hung = Catalog()
         hung.add(plan.items[0])
-        let task = Task { try await Backup(catalog:hung,destination:dest,workers:2) { _ in }.run() }
+        let task = Task { try await Backup(catalog:hung,destination:dest) { _ in }.run() }
         try await Task.sleep(for:.milliseconds(40))
         task.cancel()
         do { try await task.value; fatalError("Cancellation ignored") } catch is CancellationError {}
         let files = try fm.contentsOfDirectory(atPath:target.path)
         precondition(!files.contains { $0.hasPrefix(".ipb-") || $0=="Test-0.mov" || $0=="Test-2.mov" })
-        print("Worker cap, timeout, serial retry, short download, double callback, cancellation and partial cleanup passed")
+        print("Sequential transfers, timeout, serial retry, short download, double callback, cancellation and partial cleanup passed")
     }
 }
 
@@ -258,5 +265,61 @@ extension Tests {
         try install(false,in:prefix.appending(path:"Missing"))
         precondition(personal.appending(path:name).resolvingSymlinksInPath().path == app.path)
         print("Homebrew receipt, opt shortcut, restore, conflict and personal fallback passed")
+    }
+}
+
+extension Tests {
+    static func verifyLiveRates() {
+        let meter = TransferMeter(now:0)
+        meter.add(read:1_000_000, written:500_000)
+        let first = meter.sample(now:0.5)
+        precondition(first.read?.rate == 2 && first.write?.rate == 1)
+        meter.add(read:2_000_000, written:2_500_000)
+        let combined = meter.sample(now:1)
+        precondition(combined.read?.rate == 3 && combined.write?.rate == 3)
+        let tail = meter.sample(now:5.5)
+        precondition(tail.read?.rate == 0.4 && tail.write?.rate == 0.5)
+        let stalled = meter.sample(now:6)
+        precondition(stalled.read?.rate == 0 && stalled.write?.rate == 0)
+    }
+
+    @MainActor static func verifyLiveBackup(_ target: URL) async throws {
+        let model = Model()
+        model.source = Device(id:"device",name:"Phone",icon:"iphone")
+        model.output = target
+        let baseline = SpeedSample.measured(bytes:1_000_000,seconds:0.01)
+        model.speeds = SpeedReport(read:baseline, write:baseline)
+        model.catalog.add(Media(id:0,name:"Growing.mov",kind:.video,bytes:2_000_000,date:nil,input:.custom { file, transfer in
+            try Data(repeating:1,count:1_000_000).write(to:file)
+            Thread.sleep(forTimeInterval:1.3)
+            try Data(repeating:1,count:2_000_000).write(to:file)
+            transfer.finish(.success(nil))
+        }))
+        model.run()
+        var sawLive = false
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.running {
+            precondition(ContinuousClock.now < deadline)
+            if model.active != nil, let rate = model.liveSpeeds.read?.rate, rate > 0 {
+                precondition(model.liveSpeeds.write?.rate == rate && rate < 10)
+                sawLive = true
+            }
+            try await Task.sleep(for:.milliseconds(30))
+        }
+        precondition(sawLive && model.copied == 1 && model.liveSpeeds.read == nil && model.speeds.read == baseline)
+        let file = target.appendingPathComponent("Growing.mov")
+        let meter = TransferMeter(now:0)
+        let copied = Media(id:1,name:"Stream.mov",kind:.video,bytes:2_000_000,date:nil,input:.file(file))
+        let stream = try Destination(target,source:nil)
+        let wrote = try await stream.copy(copied,timeout:.seconds(2),meter:meter) { _,_ in }
+        let rates = meter.sample(now:1)
+        precondition(wrote && rates.read?.rate == 2 && rates.write?.rate == 2)
+        let skipMeter = TransferMeter(now:0)
+        let item = Media(id:0,name:file.lastPathComponent,kind:.video,bytes:2_000_000,date:nil,input:.file(file))
+        let destination = try Destination(target,source:nil)
+        let created = try await destination.copy(item,timeout:.seconds(2),meter:skipMeter) { _,_ in }
+        let skipped = skipMeter.sample(now:1)
+        precondition(!created && skipped.read?.rate == 0 && skipped.write?.rate == 0)
+        print("Live moving averages, partial video progress, verification skips, stall decay and test restoration passed")
     }
 }

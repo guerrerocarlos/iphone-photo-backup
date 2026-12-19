@@ -24,7 +24,6 @@ struct Activity: Identifiable {
     @Published var space: Int64?
     @Published var scanning = false
     @Published var catalog = Catalog()
-    @Published var workers = 2
     @Published var status = "Select a device to start"
     @Published var running = false
     @Published var stopping = false
@@ -34,6 +33,7 @@ struct Activity: Identifiable {
     enum SpeedPhase: Equatable { case idle, reading, writing(SpeedSample?) }
     @Published private(set) var speedPhase: SpeedPhase = .idle
     @Published var speeds = SpeedReport()
+    @Published var liveSpeeds = SpeedReport()
     @Published private(set) var speedError: String?
     private var speedJob: Task<Void,Never>?
     var testing: Bool { speedPhase != .idle }
@@ -41,7 +41,7 @@ struct Activity: Identifiable {
     var canTestWrite: Bool { output != nil && !running && !testing }
     var canTestBoth: Bool { canTestRead && canTestWrite }
     var canStart: Bool { canTestBoth && speeds.read != nil && speeds.write != nil && speedError == nil }
-    private(set) var active = [Int:Activity]()
+    private(set) var active: Activity?
     private(set) var recent = [Activity]()
     private(set) var issues = [String]()
     private(set) var copied = 0, existing = 0, failed = 0
@@ -55,7 +55,7 @@ struct Activity: Identifiable {
     var done: Int { copied + existing }
     var total: Int { catalog.items.count }
     var fraction: Double { total == 0 ? 0 : Double(done)/Double(total) }
-    var rows: [Activity] { active.values.sorted { $0.id < $1.id } + recent }
+    var rows: [Activity] { active.map { [$0] + recent } ?? recent }
     var summary: String { "\(copied) copied   ·   \(existing) already saved   ·   \(failed) failed" }
 
     func start() {
@@ -124,7 +124,6 @@ struct Activity: Identifiable {
         catalog = Catalog()
         reset()
         source = device
-        workers = device.camera == nil ? 4 : 2
         scanning = true
         status = device.camera == nil ? "Finding photos and videos…" : "Reading device library…"
         devices.open(device.camera)
@@ -167,31 +166,34 @@ struct Activity: Identifiable {
 
     private func reset() {
         attempted = false
-        active = [:]; recent = []; issues = catalog.issues
+        active = nil; recent = []; issues = catalog.issues
         copied = 0; existing = 0; failed = 0; bytes = 0
     }
 
     func event(_ event: Event) {
         switch event {
-        case .began(let item,_): active[item.id] = Activity(item)
+        case .began(let item,_): active = Activity(item)
         case .progress(let id,let n,let checking):
-            active[id]?.bytes = n
-            active[id]?.status = checking ? "Checking" : "Copying"
+            guard active?.id == id else { return }
+            active?.bytes = n
+            active?.status = checking ? "Checking" : "Copying"
         case .finished(let item,let created):
             if created { copied += 1 } else { existing += 1 }
             bytes += item.bytes
-            var row = active.removeValue(forKey:item.id) ?? Activity(item)
+            var row = active ?? Activity(item)
+            active = nil
             row.status = created ? "Copied" : "Already saved"
             recent.insert(row,at:0)
         case .failed(let item,let message,let final):
-            var row = active.removeValue(forKey:item.id) ?? Activity(item)
+            var row = active ?? Activity(item)
+            active = nil
             row.status = final ? "Failed" : "Retry queued"
             row.problem = true
             if final { failed += 1; issues.append(item.name + " — " + message) }
             recent.insert(row,at:0)
         case .retry:
             recent.removeAll { $0.problem }
-            status = "Retrying one at a time"
+            status = "Retrying missed files"
         }
         if recent.count > 20 { recent.removeLast() }
         if ContinuousClock.now - lastUpdate > .milliseconds(90) {
@@ -272,14 +274,15 @@ struct Activity: Identifiable {
         running = true; stopping = false
         status = "Preparing backup…"
         activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"Backing up photos and videos")
-        let snapshot = catalog, concurrency = workers
+        let snapshot = catalog
         job = Task {
             defer {
                 if let activity { ProcessInfo.processInfo.endActivity(activity) }
                 activity = nil
                 job = nil
-                active = [:]
+                active = nil
                 running = false; stopping = false
+                liveSpeeds = SpeedReport()
                 updateSpace()
             }
             do {
@@ -287,7 +290,15 @@ struct Activity: Identifiable {
                 try Task.checkCancellation()
                 attempted = true
                 status = "Backing up"
-                let backup = Backup(catalog:snapshot,destination:destination,workers:concurrency) { [weak self] in self?.event($0) }
+                let backup = Backup(catalog:snapshot,destination:destination) { [weak self] in self?.event($0) }
+                let monitor = Task { [meter = backup.meter] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for:.milliseconds(500)) } catch { return }
+                        guard !Task.isCancelled else { return }
+                        liveSpeeds = meter.sample()
+                    }
+                }
+                defer { monitor.cancel() }
                 try await backup.run()
                 try Task.checkCancellation()
                 status = issues.isEmpty ? "Backup complete" : "Finished with issues"

@@ -99,7 +99,7 @@ struct Interface: View {
             } else {
                 Text(value?.label ?? "—")
                     .font(.system(size:16,weight:.semibold,design:.rounded)).monospacedDigit()
-                    .foregroundStyle(value?.slow == true || (value != nil && value?.rate == nil) ? Color.orange : .primary)
+                    .foregroundStyle(!model.running && (value?.slow == true || (value != nil && value?.rate == nil)) ? Color.orange : .primary)
                     .frame(height:20)
             }
         }.frame(maxWidth:.infinity,alignment:.leading)
@@ -120,7 +120,12 @@ struct Interface: View {
             HStack(spacing:12) {
                 VStack(alignment:.leading,spacing:6) {
                     Label("Drive Speed",systemImage:"speedometer").font(.headline).foregroundStyle(.primary,ink)
-                    if model.testing {
+                    if model.running {
+                        HStack(spacing:5) {
+                            Circle().fill(mint).frame(width:6,height:6)
+                            Text("Live · 5 s average").font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else if model.testing {
                         Button("Cancel Test") { model.cancelSpeedTest() }
                     } else {
                         Button("Test Both") { model.testSpeed() }.disabled(!model.canTestBoth)
@@ -128,15 +133,19 @@ struct Interface: View {
                     }
                 }
                 Divider().frame(height:38)
-                speedMetric("Source read", currentRead, testing:model.speedPhase == .reading)
-                Button("Test Read") { model.testSpeed(.read) }.disabled(!model.canTestRead)
-                    .help("Read a sample from a source photo or video. No destination needed.")
+                speedMetric("Source read", model.running ? model.liveSpeeds.read : currentRead, testing:model.speedPhase == .reading)
+                if !model.running {
+                    Button("Test Read") { model.testSpeed(.read) }.disabled(!model.canTestRead)
+                        .help("Read a sample from a source photo or video. No destination needed.")
+                }
                 Divider().frame(height:38)
-                speedMetric("Destination write", model.speeds.write, testing:testingWrite)
-                Button("Test Write") { model.testSpeed(.write) }.disabled(!model.canTestWrite)
-                    .help("Write a temporary sample in the backup folder. No source needed.")
+                speedMetric("Destination write", model.running ? model.liveSpeeds.write : model.speeds.write, testing:testingWrite)
+                if !model.running {
+                    Button("Test Write") { model.testSpeed(.write) }.disabled(!model.canTestWrite)
+                        .help("Write a temporary sample in the backup folder. No source needed.")
+                }
             }
-            if !model.testing {
+            if !model.testing && !model.running {
                 if let error = model.speedError {
                     Label(error,systemImage:"exclamationmark.triangle").foregroundStyle(.orange).font(.callout)
                 } else if let warning = model.speeds.warning {
@@ -151,7 +160,9 @@ struct Interface: View {
             }
         }.padding(.horizontal,18).padding(.vertical,13)
             .background(card,in:RoundedRectangle(cornerRadius:14))
-            .help("Pre-backup estimates in MB/s. Samples of at least 1 MiB are flagged below 10 MB/s.")
+            .help(model.running
+                ? "Average MB/s over the last five seconds. Camera rates use download progress and file growth. Verification and skipped files add no bytes."
+                : "Pre-backup estimates in MB/s. Samples of at least 1 MiB are flagged below 10 MB/s.")
     }
 
     var progressTitle: String {
@@ -188,9 +199,6 @@ struct Interface: View {
                 if !model.issues.isEmpty {
                     Button("Issues (\(model.issues.count))") { model.showIssues = true }
                 }
-                Picker("Workers",selection:$model.workers) {
-                    ForEach(1...8,id:\.self) { Text("\($0)").tag($0) }
-                }.fixedSize().disabled(model.running).help("Simultaneous transfers. Try one if the device is busy.")
                 if model.running {
                     Button("Stop",role:.destructive) { model.stop() }.controlSize(.large).disabled(model.stopping)
                 } else {
@@ -202,7 +210,7 @@ struct Interface: View {
     }
 
     func fileRow(_ row: Activity) -> some View {
-        let active = model.active[row.id] != nil
+        let active = model.active?.id == row.id
         let tint = row.kind == .photo ? ink : Color.purple
         return HStack(spacing:12) {
             Image(systemName:row.kind.icon).foregroundStyle(tint).frame(width:32,height:32)
@@ -226,7 +234,6 @@ struct Interface: View {
             HStack {
                 Eyebrow("Transfer activity")
                 Spacer()
-                if model.running { Text("\(model.active.count) active").font(.caption).foregroundStyle(.secondary) }
             }.padding(.horizontal,3)
             if model.rows.isEmpty {
                 VStack(spacing:7) {
