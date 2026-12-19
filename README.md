@@ -2,9 +2,21 @@
 
 Copy photos and videos from an iPhone, iPad, camera, SD card or folder to a drive on your Mac. The app uses macOS Image Capture and the filesystem directly. All transfers stay local and the app leaves the source files in place.
 
-[Download for Apple Silicon](https://github.com/guerrerocarlos/iphone-photo-backup/releases/latest/download/iPhone-Photos-Backup-arm64.dmg) · [Releases and SHA-256 checksums](https://github.com/guerrerocarlos/iphone-photo-backup/releases) · [Setup guide](https://carlosguerrero.com/app/iphone-photo-backup)
+## Install with Homebrew
 
-Requires macOS 14 or later on Apple Silicon. Drag the app from the disk image into Applications. The build is ad hoc signed and has no Apple notarization. macOS may block first launch.
+Requires macOS 14 or later on Apple Silicon. Paste this command into Terminal with [Homebrew](https://brew.sh/) installed.
+
+```sh
+brew install guerrerocarlos/tap/iphone-photo-backup && iphone-photo-backup
+```
+
+If Homebrew asks for trust, review the [formula](https://github.com/guerrerocarlos/homebrew-tap/blob/main/Formula/iphone-photo-backup.rb). On first launch, the app adds a shortcut to Applications, falling back to `~/Applications` when needed. Existing apps are preserved. The shortcut follows upgrades. Use **iPhone Photos Backup → Add to Applications** to restore it.
+
+Quit the app before running `brew upgrade guerrerocarlos/tap/iphone-photo-backup`. To uninstall, run `brew uninstall guerrerocarlos/tap/iphone-photo-backup` and remove the shortcut.
+
+You can also [download the disk image](https://github.com/guerrerocarlos/iphone-photo-backup/releases/latest/download/iPhone-Photos-Backup-arm64.dmg) and drag the app into Applications. Both builds are ad hoc signed and have no Apple notarization. macOS may block first launch.
+
+[Releases and SHA-256 checksums](https://github.com/guerrerocarlos/iphone-photo-backup/releases) · [Setup guide](https://carlosguerrero.com/app/iphone-photo-backup)
 
 ![Sample backup showing active photo and video transfers](Assets/Preview.webp)
 
@@ -48,3 +60,5 @@ open "dist/iPhone Photos Backup.app"
 ```
 
 The test suite uses temporary folders and simulated device callbacks. For a hardware check, use a trusted phone with a known photo and video, interrupt a transfer, rerun into the same folder and verify the saved files. Run `Scripts/preview.sh` to render the interface with example data.
+
+For a release, update `VERSION`, run the tests and build with `--dmg`. Attach the versioned ARM64 tarball, DMG, DMG checksum and `SHA256SUMS.txt` from `dist/` to the matching GitHub release tagged `v<VERSION>`. The shared tap checks the archive and checksum manifest before updating its formula.

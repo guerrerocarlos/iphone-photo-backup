@@ -28,5 +28,14 @@ if [ "${1:-}" = "--dmg" ]; then
   dmg=iPhone-Photos-Backup-arm64.dmg
   hdiutil create -ov -format UDZO -fs HFS+ -volname "$name" -srcfolder "$work/disk" "dist/$dmg"
   hdiutil verify "dist/$dmg"
-  (cd dist && shasum -a 256 "$dmg" > "$dmg.sha256")
+  archive="iPhonePhotosBackup-$version-macos-arm64.tar.gz"
+  (cd dist
+   COPYFILE_DISABLE=1 tar -czf "$archive" "$name.app"
+   shasum -a 256 "$dmg" > "$dmg.sha256"
+   shasum -a 256 "$archive" "$dmg" > SHA256SUMS.txt
+   shasum -a 256 -c SHA256SUMS.txt)
+  mkdir "$work/check"
+  tar -xzf "dist/$archive" -C "$work/check"
+  codesign --verify --strict --deep "$work/check/$name.app"
+  test "$(lipo -archs "$work/check/$name.app/Contents/MacOS/iPhonePhotosBackup")" = arm64
 fi

@@ -9,6 +9,7 @@ import Foundation
         let folder = root.appendingPathComponent("DCIM")
         let target = work.appendingPathComponent("Backup")
         for dir in [folder,target] { try fm.createDirectory(at:dir,withIntermediateDirectories:true) }
+        try verifyShortcut(work)
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
         try Data(repeating:77,count:8_400_000).write(to:folder.appendingPathComponent("IMG_01.MOV"))
@@ -192,5 +193,49 @@ extension Tests {
         try await waitFor { !other.scanning && !other.testing }
         precondition(other.canStart && !other.attempted && other.speeds?.write.rate != nil)
         print("Drive Speed automatic checks in either selection order, retest, cancel, manual start, history and invalidation passed")
+    }
+}
+
+extension Tests {
+    static func verifyShortcut(_ work: URL) throws {
+        let fm = FileManager.default
+        let prefix = work.resolvingSymlinksInPath()
+        let keg = prefix.appending(path:"Cellar/iphone-photo-backup/1.0.1")
+        let name = "iPhone Photos Backup.app"
+        let app = keg.appending(path:name)
+        let shared = prefix.appending(path:"Applications")
+        let personal = prefix.appending(path:"User/Applications")
+        let opt = prefix.appending(path:"opt/iphone-photo-backup")
+        for folder in [app,shared,prefix.appending(path:"opt"),prefix.appending(path:"bin")] {
+            try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        }
+        try fm.createSymbolicLink(at:prefix.appending(path:"bin/brew"),withDestinationURL:URL(filePath:"/usr/bin/true"))
+        try fm.createSymbolicLink(at:opt,withDestinationURL:keg)
+        precondition(ApplicationsShortcut(app:app) == nil)
+        let receipt = #"{"source":{"tap":"guerrerocarlos/tap","spec":"stable"}}"#
+        try Data(receipt.utf8).write(to:keg.appending(path:"INSTALL_RECEIPT.json"))
+        guard let shortcut = ApplicationsShortcut(app:app) else { fatalError("Unrecognized keg") }
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        func install(_ automatic: Bool, in folder: URL) throws {
+            try shortcut.install(automatic:automatic,system:folder,personal:personal,defaults:defaults)
+        }
+        let link = shared.appending(path:name)
+        try install(true,in:shared)
+        let path = try fm.destinationOfSymbolicLink(atPath:link.path)
+        precondition(path == opt.appending(path:name).path)
+        try fm.removeItem(at:link)
+        try install(true,in:shared)
+        precondition(!fm.fileExists(atPath:link.path))
+        try install(false,in:shared)
+        precondition(link.resolvingSymlinksInPath().path == app.path)
+        try fm.removeItem(at:link)
+        try Data([7]).write(to:link)
+        do { try install(false,in:shared); fatalError("Replaced existing app") }
+        catch let e as POSIXError { precondition(e.code == .EEXIST) }
+        try install(false,in:prefix.appending(path:"Missing"))
+        precondition(personal.appending(path:name).resolvingSymlinksInPath().path == app.path)
+        print("Homebrew receipt, opt shortcut, restore, conflict and personal fallback passed")
     }
 }
