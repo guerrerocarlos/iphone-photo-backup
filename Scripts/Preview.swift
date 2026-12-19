@@ -12,6 +12,8 @@ import SwiftUI
         m.devices.volumes = [Device(id:"drive",name:"Photo Archive",icon:"externaldrive")]
         m.output = URL(fileURLWithPath:"/Volumes/Photo Archive/Camera Roll")
         m.space = 784_000_000_000
+        m.speeds = SpeedReport(read:.measured(bytes:8_000_000,seconds:0.25),
+                               write:.measured(bytes:8_000_000,seconds:0.02))
         m.attempted = true; m.running = true; m.status = "Backing up"; m.workers = 3
         for i in 0..<1840 {
             let video = i % 7 == 0

@@ -30,10 +30,13 @@ struct Activity: Identifiable {
     @Published var stopping = false
     @Published var attempted = false
     @Published var showIssues = false
-    enum SpeedPhase { case idle, reading, writing, review }
+    enum SpeedPhase: Equatable { case idle, reading, writing(SpeedSample) }
     @Published private(set) var speedPhase: SpeedPhase = .idle
-    @Published private(set) var speeds: SpeedReport?
-    private var decision: CheckedContinuation<Bool,Never>?
+    @Published var speeds: SpeedReport?
+    @Published private(set) var speedError: String?
+    private var speedJob: Task<Void,Never>?
+    var testing: Bool { speedPhase != .idle }
+    var canStart: Bool { canTest && speeds != nil && speedError == nil }
     private(set) var active = [Int:Activity]()
     private(set) var recent = [Activity]()
     private(set) var issues = [String]()
@@ -48,7 +51,7 @@ struct Activity: Identifiable {
     var done: Int { copied + existing }
     var total: Int { catalog.items.count }
     var fraction: Double { total == 0 ? 0 : Double(done)/Double(total) }
-    var canStart: Bool { source != nil && !running && !scanning && total > 0 && output != nil }
+    var canTest: Bool { source != nil && !running && !testing && !scanning && total > 0 && output != nil }
     var rows: [Activity] { active.values.sorted { $0.id < $1.id } + recent }
     var summary: String { "\(copied) copied   ·   \(existing) already saved   ·   \(failed) failed" }
 
@@ -61,7 +64,7 @@ struct Activity: Identifiable {
             }
             if self.source?.id == key || affected(self.source?.url) {
                 self.stop("Source disconnected")
-                self.speeds = nil
+                self.clearSpeed()
                 self.generation = UUID()
                 self.scan?.cancel()
                 self.scanning = false
@@ -70,7 +73,7 @@ struct Activity: Identifiable {
             }
             if affected(self.output) {
                 self.stop("Destination disconnected")
-                self.speeds = nil
+                self.clearSpeed()
                 self.output = nil; self.space = nil
                 self.status = "Destination disconnected"
             }
@@ -98,18 +101,23 @@ struct Activity: Identifiable {
         if !input { panel.directoryURL = output }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         if input { select(Device(id:"folder",name:url.lastPathComponent,icon:"folder",url:url)) }
-        else {
-            output = url.resolvingSymlinksInPath()
-            updateSpace()
-            speeds = nil
-            if attempted { reset(); status = "Ready to back up" }
-        }
+        else { setDestination(url) }
+    }
+
+    func setDestination(_ url: URL) {
+        guard !running else { return }
+        clearSpeed()
+        output = url.resolvingSymlinksInPath()
+        updateSpace()
+        if attempted { reset(); status = "Ready to back up" }
+        testSpeed()
     }
 
     func select(_ device: Device) {
         guard !running else { return }
         generation = UUID()
         scan?.cancel()
+        clearSpeed()
         catalog = Catalog()
         reset()
         source = device
@@ -122,6 +130,8 @@ struct Activity: Identifiable {
 
     private func read(_ load: @escaping () throws -> Catalog) {
         scan?.cancel()
+        clearSpeed()
+        scanning = true
         let token = UUID()
         generation = token
         let task = Task.detached(priority:.userInitiated) { try load() }
@@ -135,6 +145,7 @@ struct Activity: Identifiable {
                 self.catalog = catalog
                 issues = catalog.issues
                 status = total > 0 ? "Ready to back up" : "No photos or videos found"
+                testSpeed()
             case .failure(let error): status = error.localizedDescription
             }
         }
@@ -152,7 +163,6 @@ struct Activity: Identifiable {
     }
 
     private func reset() {
-        speeds = nil
         attempted = false
         active = [:]; recent = []; issues = catalog.issues
         copied = 0; existing = 0; failed = 0; bytes = 0
@@ -187,42 +197,51 @@ struct Activity: Identifiable {
         }
     }
 
-    func answerSpeedCheck(retry: Bool) {
-        let pending = decision
-        decision = nil
-        pending?.resume(returning:retry)
+    func cancelSpeedTest() {
+        speedJob?.cancel()
+        speedJob = nil
+        speedPhase = .idle
     }
 
-    typealias Check = @MainActor (Catalog, Destination, @escaping @MainActor () -> Void) async throws -> SpeedReport
+    private func clearSpeed() {
+        cancelSpeedTest()
+        speeds = nil
+        speedError = nil
+    }
 
-    private func verify(_ snapshot: Catalog, _ destination: Destination, check: Check) async throws {
-        while true {
-            try Task.checkCancellation()
-            speeds = nil
-            speedPhase = .reading
-            status = "Checking source read speed…"
-            let result = try await check(snapshot, destination) { [weak self] in
+    typealias Check = @MainActor (Catalog, BackupFolder, @escaping @MainActor (SpeedSample) -> Void) async throws -> SpeedReport
+
+    func testSpeed(check: @escaping Check = SpeedCheck.run) {
+        guard canTest, let output, let source else { return }
+        let snapshot = catalog
+        speedPhase = .reading
+        speedJob = Task {
+            do {
+                let folder = try await Task.detached { try BackupFolder(output, source:source.url) }.value
+                try Task.checkCancellation()
+                let result = try await check(snapshot, folder) { [weak self] read in
+                    guard !Task.isCancelled else { return }
+                    self?.speedPhase = .writing(read)
+                }
+                try Task.checkCancellation()
+                speeds = result
+                speedError = nil
+            } catch {
+                // A replacement selection may already have its own test in flight.
                 guard !Task.isCancelled else { return }
-                self?.speedPhase = .writing
-                self?.status = "Checking destination write speed…"
+                speeds = nil
+                speedError = error.localizedDescription
             }
-            try Task.checkCancellation()
-            speeds = result
-            guard result.warning != nil else { return }
-            speedPhase = .review
-            status = "Review speed check"
-            let retry = await withCheckedContinuation { decision = $0 }
-            try Task.checkCancellation()
-            if !retry { return }
+            speedPhase = .idle
+            speedJob = nil
         }
     }
 
-    func run(check: @escaping Check = SpeedCheck.run) {
+    func run() {
         guard canStart, let output, let source else { return }
         reset()
         running = true; stopping = false
-        status = "Preparing speed check…"
-        speedPhase = .reading
+        status = "Preparing backup…"
         activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"Backing up photos and videos")
         let snapshot = catalog, concurrency = workers
         job = Task {
@@ -230,16 +249,13 @@ struct Activity: Identifiable {
                 if let activity { ProcessInfo.processInfo.endActivity(activity) }
                 activity = nil
                 job = nil
-                speedPhase = .idle
                 active = [:]
                 running = false; stopping = false
                 updateSpace()
             }
             do {
                 let destination = try await Task.detached { try Destination(output,source:source.url) }.value
-                try await verify(snapshot, destination, check:check)
                 try Task.checkCancellation()
-                speedPhase = .idle
                 attempted = true
                 status = "Backing up"
                 let backup = Backup(catalog:snapshot,destination:destination,workers:concurrency) { [weak self] in self?.event($0) }
@@ -254,8 +270,8 @@ struct Activity: Identifiable {
     }
 
     func stop(_ reason: String = "Backup stopped") {
+        if testing { cancelSpeedTest() }
         guard running else { return }
         stopping = true; status = "Stopping…"; stopReason = reason; job?.cancel()
-        answerSpeedCheck(retry:false)
     }
 }

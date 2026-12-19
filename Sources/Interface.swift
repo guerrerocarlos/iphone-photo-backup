@@ -88,19 +88,80 @@ struct Interface: View {
         }.padding(16).background(card,in:RoundedRectangle(cornerRadius:14))
     }
 
-    func speedLabel(_ title: String, _ sample: SpeedSample, icon: String) -> some View {
-        HStack(spacing:6) {
-            Label(title, systemImage:icon).foregroundStyle(.secondary)
-            Text(sample.label).fontWeight(.semibold).monospacedDigit()
-                .foregroundStyle(sample.slow || sample.rate == nil ? Color.orange : Color.primary)
-        }.fixedSize()
+    func speedMetric(_ title: String, _ value: SpeedSample?, testing: Bool) -> some View {
+        VStack(alignment:.leading,spacing:4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            if testing {
+                HStack(spacing:6) {
+                    ProgressView().controlSize(.small)
+                    Text("Testing…").font(.callout)
+                }.frame(height:20)
+            } else {
+                Text(value?.label ?? "—")
+                    .font(.system(size:16,weight:.semibold,design:.rounded)).monospacedDigit()
+                    .foregroundStyle(value?.slow == true || (value != nil && value?.rate == nil) ? Color.orange : .primary)
+                    .frame(height:20)
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+
+    var driveSpeed: some View {
+        VStack(alignment:.leading,spacing:9) {
+            HStack(spacing:18) {
+                Label("Drive Speed",systemImage:"speedometer")
+                    .font(.headline).foregroundStyle(.primary,ink)
+                Divider().frame(height:32)
+                switch model.speedPhase {
+                case .reading:
+                    speedMetric("Source read", nil, testing:true)
+                    speedMetric("Destination write", nil, testing:false)
+                case .writing(let read):
+                    speedMetric("Source read", read, testing:false)
+                    speedMetric("Destination write", nil, testing:true)
+                case .idle:
+                    speedMetric("Source read", model.speeds?.read, testing:false)
+                    speedMetric("Destination write", model.speeds?.write, testing:false)
+                }
+                if model.testing {
+                    Button("Cancel Test") { model.cancelSpeedTest() }
+                } else {
+                    Button(model.speeds == nil ? "Run Test" : "Test Again") { model.testSpeed() }
+                        .disabled(!model.canTest)
+                        .help("Measure both speeds without starting a backup.")
+                }
+            }
+            if !model.testing {
+                if let error = model.speedError {
+                    Label(error,systemImage:"exclamationmark.triangle").foregroundStyle(.orange).font(.callout)
+                } else if let speeds = model.speeds, let warning = speeds.warning {
+                    let advice = speeds.read == .unavailable && !speeds.write.slow
+                        ? "This source may not support sample reads."
+                        : "Check the cables, try a direct USB port and test again."
+                    Label(warning + ". " + advice,systemImage:"exclamationmark.triangle.fill")
+                        .font(.callout).foregroundStyle(.orange)
+                } else if model.speeds?.read.small == true {
+                    Text("Small sample. Speeds may vary with larger files.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }.padding(.horizontal,18).padding(.vertical,13)
+            .background(card,in:RoundedRectangle(cornerRadius:14))
+            .help("Pre-backup estimates in MB/s. Samples of at least 1 MiB are flagged below 10 MB/s.")
+    }
+
+    var progressTitle: String {
+        if !model.attempted && !model.running {
+            if model.testing { return "Testing drive speeds…" }
+            if model.speedError != nil { return "Check the destination" }
+            if model.canTest && !model.canStart { return "Speed test canceled" }
+        }
+        return model.status
     }
 
     var progress: some View {
         VStack(alignment:.leading,spacing:15) {
             HStack(spacing:10) {
-                if model.scanning || model.speedPhase == .reading || model.speedPhase == .writing { ProgressView().controlSize(.small) }
-                Text(model.status).font(.system(size:18,weight:.semibold)).lineLimit(2)
+                if model.scanning { ProgressView().controlSize(.small) }
+                Text(progressTitle).font(.system(size:18,weight:.semibold)).lineLimit(2)
                 Spacer()
                 if model.total > 0 {
                     Text("\(model.done.formatted()) / \(model.total.formatted())").monospacedDigit().foregroundStyle(.secondary)
@@ -114,13 +175,6 @@ struct Interface: View {
                         .frame(width:proxy.size.width*model.fraction)
                 }
             }.frame(height:9)
-            if let speeds = model.speeds {
-                HStack(spacing:22) {
-                    speedLabel("Source read", speeds.read, icon:"arrow.up.circle")
-                    speedLabel("Destination write", speeds.write, icon:"arrow.down.circle")
-                    if speeds.read.small { Text("Small sample").foregroundStyle(.secondary) }
-                }.font(.callout).help("Short speed estimates before backup. Rates below 10 MB/s are flagged for samples of at least 1 MiB.")
-            }
             HStack {
                 if model.attempted { Text(model.summary).font(.callout).foregroundStyle(.secondary) }
                 else { Text("Original files stay on the source.").foregroundStyle(.secondary) }
@@ -166,33 +220,18 @@ struct Interface: View {
             HStack {
                 Eyebrow("Transfer activity")
                 Spacer()
-                if model.running && model.speedPhase == .idle { Text("\(model.active.count) active").font(.caption).foregroundStyle(.secondary) }
+                if model.running { Text("\(model.active.count) active").font(.caption).foregroundStyle(.secondary) }
             }.padding(.horizontal,3)
-            if model.speedPhase != .idle {
-                VStack(spacing:10) {
-                    if model.speedPhase == .review, let warning = model.speeds?.warning {
-                        Label(warning, systemImage:"exclamationmark.triangle.fill").font(.headline).foregroundStyle(.orange)
-                        if model.speeds?.read == .unavailable, model.speeds?.write.slow == false {
-                            Text("The source may not support sample reads. Check the connection or continue with full files.")
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Check the cables and try a direct USB port, then run the check again.").foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Button("Continue Anyway") { model.answerSpeedCheck(retry:false) }
-                            Button("Check Again") { model.answerSpeedCheck(retry:true) }.buttonStyle(.borderedProminent).tint(ink)
-                        }.disabled(model.stopping)
-                    } else {
-                        Label("Speed check", systemImage:"speedometer").font(.headline)
-                        Text("Backup will start automatically if speeds look good.").foregroundStyle(.secondary)
-                    }
-                }.multilineTextAlignment(.center).padding(10)
-                    .frame(maxWidth:.infinity,maxHeight:.infinity).background(card,in:RoundedRectangle(cornerRadius:14))
-            } else if model.rows.isEmpty {
-                VStack(spacing:12) {
-                    Image(systemName:"photo.on.rectangle.angled").font(.system(size:32,weight:.light)).foregroundStyle(ink)
+            if model.rows.isEmpty {
+                VStack(spacing:7) {
+                    Image(systemName:"photo.on.rectangle.angled").font(.system(size:25,weight:.light)).foregroundStyle(ink)
                     Text("Photos and videos will appear here").font(.headline)
-                    Text("Select a source, choose a folder, then start your backup.").foregroundStyle(.secondary)
+                    Text(model.running ? "Preparing transfers…" :
+                         model.testing ? "Review the results below before starting your backup." :
+                         model.speedError != nil ? "Check the message below or choose another backup folder." :
+                         model.canStart ? "Review the speeds below, then click Start Backup." :
+                         model.canTest ? "Run a speed test below before starting your backup." :
+                         "Select a source and choose a backup folder.").foregroundStyle(.secondary)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity).background(card,in:RoundedRectangle(cornerRadius:14))
             } else {
                 ScrollView {
@@ -211,7 +250,7 @@ struct Interface: View {
         HStack(spacing:0) {
             sidebar
             Divider()
-            VStack(alignment:.leading,spacing:18) {
+            VStack(alignment:.leading,spacing:14) {
                 HStack {
                     VStack(alignment:.leading,spacing:6) {
                         Text(model.source?.name ?? "iPhone Photos Backup").font(.system(size:25,weight:.bold)).lineLimit(1)
@@ -228,6 +267,7 @@ struct Interface: View {
                 destination
                 progress
                 activity
+                driveSpeed
             }.padding(24).frame(maxWidth:.infinity,maxHeight:.infinity).background(background)
         }.frame(minWidth:930,minHeight:585)
             .focusEffectDisabled(!keyboardNavigation)

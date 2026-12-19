@@ -68,8 +68,8 @@ enum SpeedCheck {
         return result ?? .unavailable
     }
 
-    static func run(_ catalog: Catalog, destination: Destination,
-                    writing: @escaping @MainActor () -> Void) async throws -> SpeedReport {
+    static func run(_ catalog: Catalog, destination: BackupFolder,
+                    writing: @escaping @MainActor (SpeedSample) -> Void) async throws -> SpeedReport {
         try Task.checkCancellation()
         let item = catalog.items.max { $0.bytes < $1.bytes }
         let size = Int(min(Int64(limit), max(0, item?.bytes ?? 0)))
@@ -98,7 +98,7 @@ enum SpeedCheck {
             }
         }
         try Task.checkCancellation()
-        await writing()
+        await writing(read)
         let write = try await sample { finish in
             let count = size == 0 ? limit : size
             var data = Data(count:count)

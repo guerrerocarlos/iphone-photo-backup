@@ -21,16 +21,12 @@ struct FolderID: Equatable {
     }
 }
 
-/// Reserve names atomically even when two workers have identically named files.
-/// No file is ever opened for writing outside our private scratch directory.
-actor Destination {
-    nonisolated let root: URL
-    nonisolated let identity: FolderID
-    private let journal: URL
-    private var receipts = [String:Receipt]()
-    private var journalError = false
+/// Shared validation lets speed tests run without loading the backup receipts.
+struct BackupFolder {
+    let root: URL
+    private let identity: FolderID
 
-    init(_ url: URL, source: URL?, receiptRoot: URL = URL.applicationSupportDirectory) throws {
+    init(_ url: URL, source: URL?) throws {
         let folder = url.resolvingSymlinksInPath().standardizedFileURL
         if let source {
             let path = source.resolvingSymlinksInPath().standardizedFileURL.path
@@ -41,6 +37,26 @@ actor Destination {
         root = folder
         identity = try FolderID(folder)
         guard FileManager.default.isWritableFile(atPath:folder.path) else { throw Problem("This destination is read-only.") }
+    }
+
+    func check() throws {
+        guard try FolderID(root) == identity else { throw Problem("Destination changed. Choose it again.") }
+    }
+}
+
+/// Reserve names atomically even when two workers have identically named files.
+/// No file is ever opened for writing outside our private scratch directory.
+actor Destination {
+    nonisolated let root: URL
+    private nonisolated let validated: BackupFolder
+    private let journal: URL
+    private var receipts = [String:Receipt]()
+    private var journalError = false
+
+    init(_ url: URL, source: URL?, receiptRoot: URL = URL.applicationSupportDirectory) throws {
+        validated = try BackupFolder(url, source:source)
+        let folder = validated.root
+        root = folder
         let volume = try? folder.resourceValues(forKeys:[.volumeUUIDStringKey]).volumeUUIDString
         let id = SHA256.hash(data:Data((folder.path+"|"+(volume ?? "")).utf8)).hex
         journal = receiptRoot.appendingPathComponent("iPhone Photos Backup/Receipts/"+id+".jsonl")
@@ -51,9 +67,7 @@ actor Destination {
         }
     }
 
-    nonisolated func check() throws {
-        guard try FolderID(root) == identity else { throw Problem("Destination changed. Choose it again.") }
-    }
+    nonisolated func check() throws { try validated.check() }
 
     private func record(_ item: Media, target: URL, size: Int64, hash: String) {
         guard let key = item.receipt else { return }
