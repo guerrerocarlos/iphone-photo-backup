@@ -18,6 +18,8 @@ import UniformTypeIdentifiers
         try await verifyDatedFolders(work)
         try await verifyStopResume(work)
         try await verifyDurableResume(work)
+        try await verifyRetryReport(work)
+        try await verifyTransferStart(work)
         verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
@@ -78,7 +80,7 @@ import UniformTypeIdentifiers
         let measured = meter.sample(now:1)
         precondition(measured.read == .measured(bytes:8,seconds:1) && measured.write == measured.read)
         try await verifyLiveBackup(target)
-        print("Verified receipts skip a repeat download, changed copies recover, progressing videos outlive the idle timeout")
+        print("Verified receipts skip a repeat download, changed copies recover, completed video bytes counted once")
 
         var plan = Catalog()
         let lock = NSLock()
@@ -88,6 +90,7 @@ import UniformTypeIdentifiers
             plan.add(Media(id:i,name:"Test-\(i).mov",kind:.video,bytes:2,date:nil,input:.custom { file, transfer in
                 let attempt = lock.withLock { attempts[i,default:0] += 1; return attempts[i]! }
                 if i == 0 { lock.withLock { pending = transfer }; return }
+                if i == 3 && attempt < 3 { throw Problem("Needs both retries") }
                 if i == 1 && attempt == 1 { throw Problem("Transient failure") }
                 try Data(i == 2 ? [1] : [3,4]).write(to:file)
                 transfer.finish(.success(nil))
@@ -95,19 +98,26 @@ import UniformTypeIdentifiers
             }))
         }
         var order = [Int]()
+        var reportURL: URL?
         var finished = 0, errors = 0, live = 0, peak = 0
         try await Backup(catalog:plan,destination:dest,timeout:.milliseconds(120)) { event in
             switch event {
             case .began(let item,_): order.append(item.id); live += 1; peak = max(peak,live)
             case .finished: live -= 1; finished += 1
             case .failed(_,_,let final): live -= 1; if final { errors += 1 }
+            case .failureReport(let result):
+                precondition(live == 0 && errors == 2 && reportURL == nil)
+                reportURL = try! result.get()
             default: break
             }
         }.run()
         pending?.finish(.success(nil))
-        precondition(order == Array(0..<8) + [0,1,2])
+        precondition(order == Array(0..<8) + [0,1,2,3] + [0,2,3])
         precondition(peak == 1 && live == 0 && finished == 6 && errors == 2)
-        precondition(attempts[0] == 2 && attempts[1] == 2 && attempts[2] == 2)
+        precondition(attempts[0] == 3 && attempts[1] == 2 && attempts[2] == 3 && attempts[3] == 3)
+        let report = try String(contentsOf:reportURL!,encoding:.utf8)
+        precondition(report.contains("Test-0.mov — No data received before timeout.") && report.contains("Test-2.mov — Incomplete transfer."))
+        precondition(!report.contains("Test-1.mov") && !report.contains("Test-3.mov"))
         var hung = Catalog()
         hung.add(plan.items[0])
         let task = Task { try await Backup(catalog:hung,destination:dest) { _ in }.run() }
@@ -116,7 +126,8 @@ import UniformTypeIdentifiers
         do { try await task.value; fatalError("Cancellation ignored") } catch is CancellationError {}
         let files = try fm.subpathsOfDirectory(atPath:target.path)
         precondition(!files.contains { $0.hasPrefix(".ipb-") || $0.hasSuffix("/Test-0.mov") || $0.hasSuffix("/Test-2.mov") })
-        print("Sequential transfers, timeout, serial retry, short download, double callback, cancellation and partial cleanup passed")
+        precondition(files.filter { $0.hasSuffix(".txt") } == [reportURL!.lastPathComponent])
+        print("Sequential transfers, timeout, two retry passes, failed files report, short download, double callback, cancellation and partial cleanup passed")
     }
 }
 
@@ -486,7 +497,7 @@ extension Tests {
             model.run()
             precondition(model.running && !model.paused && model.phase == .resuming)
             try await waitFor { lock.withLock { delayed != nil } }
-            precondition(model.guidance.heading == (completed == 1 ? "Copying and checking" : "One more attempt"))
+            precondition(model.guidance.heading == (completed == 1 ? "Copying and checking" : "Retry 1 of 2"))
             precondition(model.done == completed && model.copied == completed)
             model.stop()
             precondition(model.stopping && !model.canStart && model.status == "Stopping…")
@@ -555,7 +566,8 @@ extension Tests {
         precondition(model.status == "Waiting for access" && model.running)
         model.sourceNotice(.reading)
         precondition(model.status == "Backing up" && !model.scanning)
-        model.event(.retry)
+        model.event(.began(item,2))
+        precondition(model.guidance.heading == "Retry 2 of 2")
         model.event(.failed(item,"Read error",true))
         model.phase = .complete
         precondition(model.guidance.heading == "Review the issues")
@@ -669,21 +681,21 @@ extension Tests {
             saved.append(copy.target)
         }
         let check = try ResumePlan.load(Catalog.disk(source),folder:folder,state:state)!
-        precondition(check.copied == 4 && check.pending.count == 1)
+        precondition(check.copied == 4 && check.remaining.count == 1)
         try fm.removeItem(at:saved[0])
         try Data([4,3,2,1]).write(to:saved[1])
         try Data([8,8,8,8]).write(to:source.appending(path:catalog.items[2].name),options:.atomic)
         let restored = try ResumePlan.load(Catalog.disk(source),folder:folder,state:state)!
-        precondition(restored.copied == 1 && restored.pending.count == 4)
-        precondition(restored.pending.first?.name == catalog.items.last?.name)
-        precondition(!restored.pending.contains { $0.name == catalog.items[3].name })
+        precondition(restored.copied == 1 && restored.remaining.count == 4)
+        precondition(restored.remaining.first?.name == catalog.items.last?.name)
+        precondition(!restored.remaining.contains { $0.name == catalog.items[3].name })
         var duplicate = try Catalog.disk(source)
         duplicate.items.append(catalog.items[3])
         let ambiguous = try ResumePlan.load(duplicate,folder:folder,state:state)!
-        precondition(ambiguous.copied == 0 && ambiguous.pending.count == duplicate.items.count)
-        try plan.missed(catalog.items[4],finalError:"Unreadable")
+        precondition(ambiguous.copied == 0 && ambiguous.remaining.count == duplicate.items.count)
+        try plan.missed(catalog.items[4],pass:2,reason:"Unreadable")
         let withFailure = try ResumePlan.load(Catalog.disk(source),folder:folder,state:state)!
-        precondition(withFailure.pending.count == 3 && withFailure.issues.count == 1 && withFailure.retry.isEmpty)
+        precondition(withFailure.remaining.count == 3 && withFailure.issues.count == 1 && withFailure.queues.dropFirst().allSatisfy { $0.isEmpty })
         try plan.finish()
         print("Missing destination, same-size edits, changed source, ambiguous identity and first pending file passed")
     }
@@ -721,5 +733,99 @@ extension Tests {
         await checker.check()
         precondition(checker.status == .checked && checker.update == nil && checker.releaseURL == GitHubRelease.releases)
         print("GitHub release parsing, numeric versions, draft and preview exclusion, offline recovery and release link passed")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyTransferStart(_ work: URL) async throws {
+        let target = work.appending(path:"Deadline")
+        try FileManager.default.createDirectory(at:target,withIntermediateDirectories:false)
+        let dest = try Destination(target,source:nil)
+        var attempts = 0
+        let empty = Media(id:0,name:"Delayed.jpg",kind:.photo,bytes:1,date:nil,input:.custom { file,transfer in
+            attempts += 1
+            if attempts == 1 {
+                try Data().write(to:file)
+                return
+            }
+            try Data([1]).write(to:file)
+            transfer.finish(.success(nil))
+        })
+        let slow = Media(id:1,name:"Slow.mov",kind:.video,bytes:2,date:nil,input:.custom { file,transfer in
+            try Data([1]).write(to:file)
+            Thread.sleep(forTimeInterval:3.3)
+            try Data([1,2]).write(to:file)
+            transfer.finish(.success(nil))
+        })
+        let fast = Media(id:2,name:"Fast.jpg",kind:.photo,bytes:1,date:nil,input:.custom { file,transfer in
+            try Data([1]).write(to:file)
+            transfer.finish(.success(nil))
+        })
+        let start = ContinuousClock.now
+        var order = [Int]()
+        var finished = [Int]()
+        try await Backup(catalog:Catalog(items:[empty,slow,fast]),destination:dest) { event in
+            switch event {
+            case .began(let item,let pass):
+                order.append(item.id)
+                if pass > 0 { precondition(pass == 1 && item.id == 0 && finished == [1,2]) }
+            case .failed(let item,let reason,let final):
+                let elapsed = ContinuousClock.now - start
+                precondition(elapsed >= .seconds(3) && elapsed < .seconds(4))
+                precondition(item.id == 0 && !final && reason == "No data received before timeout.")
+            case .finished(let item,_): finished.append(item.id)
+            case .failureReport: fatalError("Reported a recovered transfer")
+            default: break
+            }
+        }.run()
+        precondition(order == [0,1,2,0] && finished == [1,2,0])
+        let saved = try Data(contentsOf:target.appending(path:"0000/000000_MOV/Slow.mov"))
+        precondition(saved == Data([1,2]))
+        print("Zero bytes at three seconds defers a file until the last item. A started video survives a longer pause.")
+    }
+
+    @MainActor static func verifyRetryReport(_ work: URL) async throws {
+        let target = work.appending(path:"RetryReport")
+        let state = work.appending(path:"RetryState")
+        try FileManager.default.createDirectory(at:target,withIntermediateDirectories:false)
+        let dest = try Destination(target,source:nil,receiptRoot:state)
+        var catalog = Catalog(sourceID:"camera:retries")
+        var order = [Int]()
+        for id in 0...2 {
+            catalog.add(Media(id:id,name:"Photo-\(id).jpg",kind:.photo,bytes:4,date:nil,input:.custom { _,_ in
+                order.append(id)
+                throw Problem("Still unreadable")
+            },resumeKey:"key-\(id)"))
+        }
+        var plan = try ResumePlan.load(catalog,folder:dest.validated,state:state)!
+        try plan.begin()
+        try plan.missed(catalog.items[0],pass:2,reason:"Earlier failure")
+        try plan.missed(catalog.items[1],pass:1,reason:"First retry failed")
+        try plan.missed(catalog.items[2],pass:0,reason:"Initial failure")
+        let restored = try ResumePlan.load(catalog,folder:dest.validated,state:state)!
+        precondition(restored.remaining.map(\.id) == [2,1] && restored.issues.count == 1)
+        let model = Model(stateRoot:state)
+        model.source = Device(id:"phone",name:"Phone",icon:"iphone")
+        model.catalog = catalog
+        model.setDestination(target)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.testing {
+            precondition(ContinuousClock.now < deadline)
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        precondition(model.nextFile == "Photo-2.jpg" && model.failed == 1 && model.failureReport == nil)
+        model.run()
+        while model.running {
+            precondition(ContinuousClock.now < deadline)
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        precondition(model.phase == .complete && model.failed == 3 && model.issues.count == 3)
+        precondition(order == [2,1,2])
+        precondition(model.retryPass == 2 && model.guidance.heading == "Review the failed files")
+        let report = try String(contentsOf:model.failureReport!,encoding:.utf8)
+        precondition(report.split(separator:"\n").dropFirst().map(String.init) == [
+            "Photo-0.jpg — Earlier failure", "Photo-1.jpg — Still unreadable", "Photo-2.jpg — Still unreadable"
+        ])
+        print("Resumed retry passes preserve earlier failures and include each file once in the report")
     }
 }

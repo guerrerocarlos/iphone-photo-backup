@@ -40,7 +40,7 @@ struct ResumePlan {
     private enum Entry: Codable {
         case order([String])
         case saved(String,Saved)
-        case retry(String)
+        case retry(String,pass: Int?) // Older logs omit the pass for the first retry.
         case failed(String,String)
     }
 
@@ -48,11 +48,11 @@ struct ResumePlan {
     private let folder: BackupFolder
     private var order = [String]()
     private var saved = [String:Saved]()
-    private var retries = Set<String>()
+    private var retries = [String:Int]()
     private var failures = [String:String]()
     private(set) var issues = [String]()
-    private(set) var pending = [Media]()
-    private(set) var retry = [Media]()
+    private(set) var queues = Array(repeating:[Media](),count:Backup.retryCount + 1)
+    var remaining: FlattenCollection<[[Media]]> { queues.joined() }
     private(set) var copied = 0, existing = 0
     private(set) var bytes: Int64 = 0
     private(set) var restored = false
@@ -88,7 +88,9 @@ struct ResumePlan {
                 switch entry {
                 case .order(let keys): previous = keys
                 case .saved(let key,let file): plan.saved[key] = file
-                case .retry(let key): plan.retries.insert(key)
+                case .retry(let key,let pass):
+                    let next = pass ?? 1
+                    if (1...Backup.retryCount).contains(next) { plan.retries[key] = next }
                 case .failed(let key,let message): plan.failures[key] = message
                 }
             }
@@ -102,7 +104,7 @@ struct ResumePlan {
                 plan.restored = true
                 plan.order.append(key)
                 if let file = plan.saved[key] {
-                    plan.retries.remove(key)
+                    plan.retries[key] = nil
                     if file.stamp.size == item.bytes && matches(file,root:folder.root,folders:&folders) {
                         if file.created { plan.copied += 1 } else { plan.existing += 1 }
                         plan.bytes += item.bytes
@@ -111,17 +113,15 @@ struct ResumePlan {
                         repair.append(item)
                     }
                 } else if let reason = plan.failures[key] {
-                    plan.issues.append(item.name + " — " + reason)
-                } else if plan.retries.contains(key) {
-                    plan.retry.append(item)
+                    plan.issues.append(item.failureDescription(reason))
                 } else {
-                    plan.pending.append(item)
+                    plan.queues[plan.retries[key] ?? 0].append(item)
                 }
             }
             // On a normal resume just reopen the log. Compact it only if the
             // library changed, a copy needs repair, or the last line was torn.
             plan.canAppend = repair.isEmpty && index.isEmpty && previous == plan.order && data.last == 10
-            plan.pending += repair
+            plan.queues[0] += repair
             try folder.check()
         }
         // New, changed or ambiguous files must never be silently skipped.
@@ -132,9 +132,9 @@ struct ResumePlan {
                 plan.order.append(key)
                 plan.saved[key] = nil
                 plan.failures[key] = nil
-                plan.retries.remove(key)
+                plan.retries[key] = nil
             }
-            plan.pending.append(item)
+            plan.queues[0].append(item)
         }
         return plan
     }
@@ -169,7 +169,7 @@ struct ResumePlan {
             for key in order {
                 if let file = saved[key] { data += try Self.line(.saved(key,file)) }
                 else if let reason = failures[key] { data += try Self.line(.failed(key,reason)) }
-                else if retries.contains(key) { data += try Self.line(.retry(key)) }
+                else if let pass = retries[key] { data += try Self.line(.retry(key,pass:pass)) }
             }
             try data.write(to:url,options:.atomic)
         }
@@ -177,7 +177,7 @@ struct ResumePlan {
         try writer.seekToEnd()
         handle = writer
         // The backup actor owns the queue from here on.
-        order = []; saved = [:]; retries = []; failures = [:]; pending = []; retry = []
+        order = []; saved = [:]; retries = [:]; failures = [:]; queues = []
     }
 
     func record(_ item: Media, result: SavedCopy) throws {
@@ -187,9 +187,9 @@ struct ResumePlan {
         try handle.write(contentsOf:Self.line(.saved(key,file)))
     }
 
-    func missed(_ item: Media, finalError: String?) throws {
+    func missed(_ item: Media, pass: Int, reason: String) throws {
         guard let key = item.resumeKey, let handle else { return }
-        let entry = finalError.map { Entry.failed(key,$0) } ?? .retry(key)
+        let entry: Entry = pass == Backup.retryCount ? .failed(key,reason) : .retry(key,pass:pass + 1)
         try handle.write(contentsOf:Self.line(entry))
     }
 

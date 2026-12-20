@@ -46,10 +46,10 @@ extension Model {
         case .copying:
             return .init("Backing up", "arrow.down.doc", "Copying and checking",
                          (phone ? "Keep your device unlocked and connected. " : "Keep the source and backup drive connected. ") +
-                         "Files are checked one at a time. You can stop and resume later.")
+                         "If no data arrives in \(Backup.startTimeoutSeconds) seconds, the app skips the file and retries it at the end.")
         case .retrying:
-            return .init("Retrying missed files", "arrow.clockwise", "One more attempt",
-                         "The app is trying missed files again. Any files it still can’t copy will appear in Issues.")
+            return .init("Retrying missed files", "arrow.clockwise", "Retry \(retryPass) of \(Backup.retryCount)",
+                         "Once data starts arriving, large files can keep copying. The app saves a report of any files that still fail.")
         default: break
         }
         switch speedPhase {
@@ -101,6 +101,10 @@ extension Model {
                          "Review Issues and check both drives. Click Back Up Again to check saved files and copy what’s missing.")
         }
         if phase == .complete {
+            if failureReport != nil {
+                return .init("Finished with issues", "exclamationmark.triangle", "Review the failed files",
+                             "Open Issues to find the report in your backup folder. Back Up Again will retry missing files.")
+            }
             if !issues.isEmpty {
                 return .init("Finished with issues", "exclamationmark.triangle", "Review the issues",
                              "Open Issues to see what needs attention. Back Up Again checks saved files and retries missing ones.")

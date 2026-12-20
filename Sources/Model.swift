@@ -42,8 +42,10 @@ struct Activity: Identifiable {
     private let stateRoot: URL
     init(stateRoot: URL = .applicationSupportDirectory) { self.stateRoot = stateRoot }
     var recovered: Bool { paused && plan?.restored == true }
-    var nextFile: String? { plan?.pending.first?.name ?? plan?.retry.first?.name }
+    var nextFile: String? { plan?.remaining.first?.name }
     @Published var showIssues = false
+    private(set) var failureReport: URL?
+    private(set) var retryPass = 0
     enum SpeedTarget { case read, write, both }
     enum SpeedPhase: Equatable { case idle, reading, validating, restoring, writing(SpeedSample?) }
     @Published private(set) var speedPhase: SpeedPhase = .idle
@@ -198,13 +200,18 @@ struct Activity: Identifiable {
     private func reset() {
         session = nil; plan = nil; phase = .idle
         active = nil; recent = []; issues = catalog.issues
+        failureReport = nil; retryPass = 0
         copied = 0; existing = 0; failed = 0; bytes = 0
     }
 
     func event(_ event: Event) {
         switch event {
         case .began(let item,let pass):
-            if pass == 1 && phase == .copying { phase = .retrying }
+            if pass != retryPass {
+                retryPass = pass
+                recent.removeAll { $0.problem }
+            }
+            if pass > 0 && phase == .copying { phase = .retrying }
             active = Activity(item)
         case .progress(let id,let n,let checking):
             guard active?.id == id else { return }
@@ -222,13 +229,14 @@ struct Activity: Identifiable {
             active = nil
             row.status = final ? "Failed" : "Retry queued"
             row.problem = true
-            if final { failed += 1; issues.append(item.name + " — " + message) }
+            if final { failed += 1; issues.append(item.failureDescription(message)) }
             recent.insert(row,at:0)
         case .checkpointError(let reason):
             issues.append("Couldn’t save resume progress on this Mac — " + reason)
-        case .retry:
-            recent.removeAll { $0.problem }
-            if !stopping { phase = .retrying }
+        case .failureReport(.success(let file)):
+            failureReport = file
+        case .failureReport(.failure(let error)):
+            issues.append("Couldn’t save the failed files report — " + error.localizedDescription)
         }
         if recent.count > 20 { recent.removeLast() }
         if ContinuousClock.now - lastUpdate > .milliseconds(90) {
@@ -289,7 +297,7 @@ struct Activity: Identifiable {
                     if let found, found.restored {
                         restoreCounts(found)
                         phase = .stopped
-                        sample = Catalog(items:found.pending + found.retry)
+                        sample = Catalog(items:Array(found.remaining))
                     }
                 }
                 if measureRead {

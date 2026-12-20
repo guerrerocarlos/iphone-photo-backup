@@ -309,7 +309,15 @@ struct Interface: View {
                     Text("Backup issues").font(.title2.bold())
                     Text("Completed files are safe. Check the source and destination, then run the backup again.")
                     ScrollView { Text(model.issues.joined(separator:"\n\n")).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
-                    HStack { Spacer(); Button("Done") { model.showIssues = false }.keyboardShortcut(.defaultAction) }
+                    HStack {
+                        if let file = model.failureReport {
+                            Button("Show Failed Files Report in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([file])
+                            }
+                        }
+                        Spacer()
+                        Button("Done") { model.showIssues = false }.keyboardShortcut(.defaultAction)
+                    }
                 }.padding(24).frame(width:540,height:360)
             }
     }

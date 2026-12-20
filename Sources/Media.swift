@@ -41,6 +41,16 @@ struct Media: Identifiable {
     var receipt: String? = nil
     var modificationDate: Date? = nil
     var resumeKey: String? = nil
+
+    func failureDescription(_ reason: String) -> String {
+        let location: String
+        switch input {
+        case .file(let url): location = url.path
+        case .camera(let file): location = (file.parentFolder?.name.map { $0 + "/" } ?? "") + name
+        case .custom: location = name
+        }
+        return location + " — " + reason
+    }
 }
 
 struct Catalog {

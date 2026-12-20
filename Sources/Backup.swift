@@ -46,7 +46,7 @@ struct BackupFolder {
 }
 
 /// Reserve names atomically without overwriting existing files.
-/// No file is ever opened for writing outside our private scratch directory.
+/// All media writes take place inside a private scratch directory.
 actor Destination {
     nonisolated let root: URL
     nonisolated let validated: BackupFolder
@@ -70,6 +70,16 @@ actor Destination {
     }
 
     nonisolated func check() throws { try validated.check() }
+
+    func writeFailureReport(_ failures: [String]) throws -> URL {
+        try check()
+        let stamp = Date().ISO8601Format().replacingOccurrences(of:":",with:"-")
+        let name = "Failed Files \(stamp) \(UUID().uuidString.prefix(8)).txt"
+        let file = root.appendingPathComponent(name)
+        let text = "iPhone Photos Backup — Failed files (\(failures.count))\n\n" + failures.joined(separator:"\n") + "\n"
+        try Data(text.utf8).write(to:file,options:.withoutOverwriting)
+        return file
+    }
 
     private func record(_ item: Media, target: URL, day: CaptureDay?, size: Int64, hash: String) {
         guard let key = item.receipt else { return }
@@ -231,27 +241,30 @@ enum Event {
     case progress(Int,Int64,Bool)
     case finished(Media,Bool)
     case failed(Media,String,Bool)
-    case retry
+    case failureReport(Result<URL,Error>)
     case checkpointError(String)
 }
 
 /// Keep the current pass and its position while the user stops a backup.
 /// Only advance after the destination reports a result for this file.
 actor Backup {
+    static let startTimeoutSeconds = 3
+    static let retryCount = 2
     private let destination: Destination
     private let timeout: Duration
     private let emit: @MainActor (Event) -> Void
-    private var pending: [Media]
-    private var retry = [Media]()
+    private var queues: [[Media]]
+    private var failures: [String]
     private var next = 0
     private var pass = 0
     private var checkpoint: ResumePlan?
 
-    init(catalog: Catalog, destination: Destination, timeout: Duration = .seconds(60), plan: ResumePlan? = nil,
+    init(catalog: Catalog, destination: Destination, timeout: Duration = .seconds(Backup.startTimeoutSeconds),
+         plan: ResumePlan? = nil,
          emit: @escaping @MainActor (Event) -> Void) {
         checkpoint = plan
-        pending = plan?.pending ?? catalog.items
-        retry = plan?.retry ?? []
+        queues = plan?.queues ?? [catalog.items] + Array(repeating:[],count:Self.retryCount)
+        failures = plan?.issues ?? []
         self.destination = destination
         self.timeout = timeout
         self.emit = emit
@@ -273,16 +286,15 @@ actor Backup {
         try Task.checkCancellation()
         try checkpoint?.check()
         await persist { try $0.begin() }
-        while next < pending.count || !retry.isEmpty {
+        while pass < queues.count {
             try Task.checkCancellation()
-            if next == pending.count {
-                pending = retry
-                retry = []
+            if next == queues[pass].count {
+                queues[pass] = []
                 next = 0
-                pass = 1
-                await emit(.retry)
+                pass += 1
+                continue
             }
-            let item = pending[next]
+            let item = queues[pass][next]
             await emit(.began(item,pass))
             do {
                 try Task.checkCancellation()
@@ -292,15 +304,25 @@ actor Backup {
                 await persist { try $0.record(item,result:result) }
                 await emit(.finished(item,result.created))
             } catch {
-                // Cancellation leaves this item in place, even during the retry pass.
+                // Stopping or losing the destination doesn't consume an attempt.
                 try Task.checkCancellation()
-                await emit(.failed(item,error.localizedDescription,pass == 1))
                 try destination.check()
-                if pass == 0 { retry.append(item) }
-                let finalError = pass == 1 ? error.localizedDescription : nil
-                await persist { try $0.missed(item,finalError:finalError) }
+                let final = pass == Self.retryCount
+                let reason = error.localizedDescription
+                if final { failures.append(item.failureDescription(reason)) }
+                else { queues[pass + 1].append(item) }
+                await persist { try $0.missed(item,pass:pass,reason:reason) }
+                await emit(.failed(item,reason,final))
             }
             next += 1
+        }
+        if !failures.isEmpty {
+            do {
+                let url = try await destination.writeFailureReport(failures)
+                await emit(.failureReport(.success(url)))
+            } catch {
+                await emit(.failureReport(.failure(error)))
+            }
         }
         await persist { try $0.finish() }
     }

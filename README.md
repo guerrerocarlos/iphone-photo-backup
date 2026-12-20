@@ -31,7 +31,7 @@ The check sends no backup or device information. It never installs an update or 
 1. Connect your iPhone by cable, unlock it and tap **Trust** if prompted. Keep it unlocked during the backup.
 2. Select the device in **Sources**. Large libraries can take a while to appear. You can also select a mounted drive or choose a folder to scan its subfolders.
 3. Choose a destination folder on a separate drive. Once both sides are ready, **Drive Speed** at the bottom of the window automatically tests any unmeasured connection.
-4. Review the speeds, use **Test Both** if needed, then click **Start Backup** to copy your media. The app processes one file at a time for all sources. It retries failed transfers after the first pass.
+4. Review the speeds, use **Test Both** if needed, then click **Start Backup** to copy your media. The app processes one file at a time for all sources. It finishes the entire source before retrying skipped or failed files.
 5. Check the counts for copied, already saved and failed files. The percentage counts successfully saved or matched items. Review any issues and verify your backup before deleting originals yourself.
 
 The bottom of **Sources** explains the current step and what to do next. It shows when a device needs unlocking, when the library is still loading, and when to choose a backup folder. During backup it explains copying, verification and retries. Afterward it points you to the backup in Finder or to **Issues** if a file needs attention.
@@ -79,7 +79,9 @@ After completion, **Back Up Again** does a full comparison. Use it if you want t
 
 ## Verification and retries
 
-- A transfer with no progress for 60 seconds gives way to the next file. Failed items get one more attempt, one at a time, after the first pass.
+- If **no data arrives in the first 3 seconds** of a transfer, the app sets the file aside and moves on. Once data starts arriving, there is no limit on total transfer time. The app still skips a started transfer if it makes no further progress for 60 seconds.
+- After the first pass, the app retries missed files once each, then gives any remaining files one final attempt. Each retry starts from the beginning with the same three-second check for the first data. The app discards partial copies.
+- If files still fail, the app saves a timestamped `Failed Files … .txt` report in the backup folder with each source file and its last error. Open **Issues → Show Failed Files Report in Finder** to locate it. Successful backups leave previous reports in place and create no new report.
 - Each transfer uses a private staging folder on the destination. The app checks file size when available and computes SHA-256. For disk sources it also compares the hash of the source stream with the staged copy.
 - Within each dated folder, matching content under the same name is reused. Different content gets a suffix such as `IMG_0123__2.HEIC`. Existing files are never overwritten.
 - For devices with stable identifiers, local receipts associate the device and file details with a saved name, size and hash. During a full comparison the app rechecks that hash before skipping a download. Without a matching receipt it may need to transfer the file again to compare contents. Receipts live in `~/Library/Application Support/iPhone Photos Backup/Receipts/` on this Mac.

@@ -16,7 +16,9 @@ final class Transfer: @unchecked Sendable {
     private var streaming = false
     private var observedGrowth = false
     private var expected: Int64 = 0
-    private var lastChange = ContinuousClock.now
+    // Once a transfer starts, only a prolonged stall should interrupt it.
+    private static let stallTimeout: Duration = .seconds(60)
+    private var lastProgress: ContinuousClock.Instant?
     private var progressCount: Int64 = 0
     private var path: URL?
     private var report: ((Int64) -> Void)?
@@ -31,7 +33,7 @@ final class Transfer: @unchecked Sendable {
         meter.add(read:input - received, written:output - current)
         received = input
         current = output
-        lastChange = .now
+        lastProgress = .now
     }
 
     func accountForCompletion(size: Int64) {
@@ -45,16 +47,19 @@ final class Transfer: @unchecked Sendable {
                 let file = folder.appendingPathComponent(item.name)
                 lock.lock()
                 if done { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
-                lastChange = .now
+                let startDeadline = ContinuousClock.now + timeout
                 self.report = report
                 expected = item.bytes
                 if case .file = item.input { streaming = true }
                 else { path = file }
                 waiter = continuation
                 timer = Task.detached { [weak self] in
+                    var deadline = startDeadline
                     while !Task.isCancelled {
-                        do { try await Task.sleep(for: min(.milliseconds(250),timeout)) } catch { return }
-                        guard let self, self.tick(timeout) else { return }
+                        let sample = min(ContinuousClock.now + .milliseconds(250),deadline)
+                        do { try await Task.sleep(until:sample,clock:.continuous) } catch { return }
+                        guard let next = self?.tick(startDeadline) else { return }
+                        deadline = next
                     }
                 }
                 lock.unlock()
@@ -87,17 +92,18 @@ final class Transfer: @unchecked Sendable {
     }
 
     private var finished: Bool { lock.withLock { done } }
-    private func tick(_ timeout: Duration) -> Bool {
+    // Sample at the deadline too, in case bytes arrived since the last UI update.
+    private func tick(_ startDeadline: ContinuousClock.Instant) -> ContinuousClock.Instant? {
         let (handle,path) = lock.withLock { (self.handle,self.path) }
         let units = handle?.completedUnitCount ?? 0
         let fraction = handle?.fractionCompleted ?? 0
         let length = path.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber }?.int64Value ?? 0
         lock.lock()
-        guard !done else { lock.unlock(); return false }
+        guard !done else { lock.unlock(); return nil }
         if !streaming {
             if units > progressCount {
                 progressCount = units
-                lastChange = .now
+                lastProgress = .now
             }
             let estimate = fraction.isFinite ? Int64(Double(expected) * min(1,max(0,fraction))) : 0
             // Image Capture may reserve the full destination length up front.
@@ -107,13 +113,17 @@ final class Transfer: @unchecked Sendable {
             let staged = reserved ? estimate : length
             observe(read:max(staged,estimate), written:staged)
         }
-        let expired = ContinuousClock.now - lastChange >= timeout
+        let deadline = lastProgress.map { $0 + Self.stallTimeout } ?? startDeadline
+        if ContinuousClock.now >= deadline {
+            let reason = lastProgress == nil ? "No data received before timeout." : "Transfer stalled for 60 seconds."
+            finishLocked(.failure(Problem(reason)),cancel:true)
+            return nil
+        }
         let callback = report
         let bytes = received
         lock.unlock()
-        if expired { finish(.failure(Problem("No progress before timeout.")), cancel:true); return false }
         callback?(bytes)
-        return true
+        return deadline
     }
 
     private func stream(_ source: URL, _ target: URL) throws {
@@ -147,6 +157,12 @@ final class Transfer: @unchecked Sendable {
     func finish(_ result: Result<String?,Error>, cancel: Bool = false) {
         lock.lock()
         guard !done else { lock.unlock(); return }
+        finishLocked(result,cancel:cancel)
+    }
+
+    // Claim completion before releasing the lock so a concurrent read, Stop
+    // or device callback cannot race the timeout decision.
+    private func finishLocked(_ result: Result<String?,Error>, cancel: Bool) {
         done = true
         let continuation = waiter, progress = handle
         waiter = nil; handle = nil; report = nil
