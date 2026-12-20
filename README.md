@@ -97,7 +97,7 @@ The app scans the camera and checks the destination. It starts copying only if i
 
 ## Build and test
 
-Use a recent Swift toolchain and macOS SDK on an Apple Silicon Mac. No third-party libraries are required.
+Use a recent Swift toolchain and macOS SDK on an Apple Silicon Mac. The standard build has no third-party dependencies. The separate [experimental AFC build](Scripts/AFC/README.md) uses libimobiledevice for direct USB reads from an iPhone or iPad.
 
 ```sh
 ./test.sh

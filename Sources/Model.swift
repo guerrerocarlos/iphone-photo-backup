@@ -77,14 +77,14 @@ struct Activity: Identifiable {
     var rows: [Activity] { active.map { [$0] + recent } ?? recent }
     var summary: String { "\(copied) copied   ·   \(existing) already saved   ·   \(failed) failed" }
 
-    func start() {
+    func start(alternate: Device? = nil) {
         devices.didLose = { [weak self] in self?.deviceLost($0) }
         devices.status = { [weak self] state in self?.sourceNotice(state) }
         devices.didCatalog = { [weak self] items,id in
             guard let self, self.source?.camera != nil, !self.attempted else { return }
             self.read { try Catalog.camera(items,device:id) }
         }
-        devices.start()
+        devices.start(alternate:alternate)
     }
 
     // Consume the launch request once. A normal launch or a selection made
@@ -117,10 +117,14 @@ struct Activity: Identifiable {
     func resumeSavedCameraBackup(in destination: URL) async {
         guard !Task.isCancelled, catalog.sourceID?.hasPrefix("camera:") == true,
               total > 0, !attempted, output == nil else { return }
+        await startAfterSpeedCheck(in:destination,requireCheckpoint:true)
+    }
+
+    func startAfterSpeedCheck(in destination: URL, requireCheckpoint: Bool) async {
         let token = generation
         setDestination(destination)
         await speedJob?.value
-        guard !Task.isCancelled, token == generation, recovered, canStart,
+        guard !Task.isCancelled, token == generation, (!requireCheckpoint || recovered), canStart,
               output == destination.resolvingSymlinksInPath() else { return }
         run()
     }
@@ -197,7 +201,8 @@ struct Activity: Identifiable {
         source = device
         sourceState = .reading
         devices.open(device.camera)
-        if let url = device.url { read { try Catalog.disk(url) } }
+        if let load = device.load { read(load) }
+        else if let url = device.url { read { try Catalog.disk(url) } }
     }
 
     private func read(_ load: @escaping () throws -> Catalog) {
@@ -407,7 +412,9 @@ struct Activity: Identifiable {
                     backup = session
                 } else {
                     let prepare = Task.detached { [stateRoot] in
-                        let destination = try Destination(output,source:source.url,receiptRoot:stateRoot)
+                        let migrate = snapshot.sourceID?.hasPrefix("afc:") == true
+                        let destination = try Destination(output,source:source.url,receiptRoot:stateRoot,
+                                                          reuseByContent:migrate,reserveBytes:migrate ? 5 * 1_073_741_824 : 0)
                         let queue = try prepared ?? ResumePlan.load(snapshot,folder:destination.validated,state:stateRoot)
                         return (destination,queue)
                     }

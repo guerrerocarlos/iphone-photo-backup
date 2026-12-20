@@ -41,6 +41,7 @@ struct Media: Identifiable {
     var receipt: String? = nil
     var modificationDate: Date? = nil
     var resumeKey: String? = nil
+    var readSample: ((Int) throws -> Void)? = nil
 
     func failureDescription(_ reason: String) -> String {
         let location: String

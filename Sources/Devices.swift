@@ -8,6 +8,7 @@ struct Device: Identifiable {
     let icon: String
     var camera: ICCameraDevice?
     var url: URL?
+    var load: (() throws -> Catalog)?
 }
 
 enum SourceState: Equatable {
@@ -25,11 +26,15 @@ final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowser
     var status: ((SourceState) -> Void)?
     private var ready = false
 
-    func start() {
+    func start(alternate: Device? = nil) {
         guard !browser.isBrowsing else { return }
-        browser.delegate = self
-        browser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue:ICDeviceTypeMask.camera.rawValue | ICDeviceLocationTypeMask.local.rawValue)!
-        browser.start()
+        if let alternate {
+            cameras = [alternate]
+        } else {
+            browser.delegate = self
+            browser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue:ICDeviceTypeMask.camera.rawValue | ICDeviceLocationTypeMask.local.rawValue)!
+            browser.start()
+        }
         let events = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didMountNotification,NSWorkspace.didUnmountNotification] {
             events.addObserver(self,selector:#selector(mountChanged),name:name,object:nil)

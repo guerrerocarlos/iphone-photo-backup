@@ -42,7 +42,7 @@ final class Transfer: @unchecked Sendable {
     private var observedGrowth = false
     private var expected: Int64 = 0
     // Once a transfer starts, only a prolonged stall should interrupt it.
-    private static let stallTimeout: Duration = .seconds(60)
+    private var stallTimeout: Duration = .seconds(60)
     private var lastProgress: ContinuousClock.Instant?
     private var progressCount: Int64 = 0
     private var path: URL?
@@ -190,9 +190,9 @@ final class Transfer: @unchecked Sendable {
             }
         }
         let firstByteDeadline = submittedAt.map { $0 + timeout } ?? startDeadline
-        let deadline = lastProgress.map { $0 + Self.stallTimeout } ?? firstByteDeadline
+        let deadline = lastProgress.map { $0 + stallTimeout } ?? firstByteDeadline
         if ContinuousClock.now >= deadline {
-            let reason = lastProgress == nil ? "No data received before timeout." : "Transfer stalled for 60 seconds."
+            let reason = lastProgress == nil ? "No data received before timeout." : "Transfer stalled for \(stallTimeout.components.seconds) seconds."
             finishLocked(.failure(Problem(reason)),cancel:true)
             return nil
         }
@@ -205,14 +205,26 @@ final class Transfer: @unchecked Sendable {
 
     private func stream(_ source: URL, _ target: URL) throws {
         let fm = FileManager.default
-        guard try fm.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType == .typeRegular,
-              fm.createFile(atPath:target.path, contents:nil) else { throw Problem("Cannot open file.") }
+        guard try fm.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType == .typeRegular
+        else { throw Problem("Cannot open file.") }
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
+        try stream(to:target,read:{ try input.read(upToCount:1024*1024) })
+    }
+
+    // The caller owns the read-only source. Each chunk counts once, even
+    // when the destination is visible to the progress sampler.
+    func stream(to target: URL, idleLimit: Duration? = nil, read: () throws -> Data?, validate: () throws -> Void = {}) throws {
+        guard lock.withLock({
+            streaming = true
+            if let idleLimit { stallTimeout = idleLimit }
+            return !done
+        }) else { return }
+        guard FileManager.default.createFile(atPath:target.path,contents:nil) else { throw Problem("Cannot open file.") }
         let output = try FileHandle(forWritingTo: target)
         defer { try? output.close() }
         var hash = SHA256()
-        while !finished, let bytes = try input.read(upToCount: 1024*1024), !bytes.isEmpty {
+        while !finished, let bytes = try read(), !bytes.isEmpty {
             let count = Int64(bytes.count)
             guard lock.withLock({ () -> Bool in
                 guard !done else { return false }
@@ -226,6 +238,7 @@ final class Transfer: @unchecked Sendable {
             hash.update(data:bytes)
         }
         guard !finished else { return }
+        try validate()
         try output.synchronize()
         try output.close()
         finish(.success(hash.finalize().hex))

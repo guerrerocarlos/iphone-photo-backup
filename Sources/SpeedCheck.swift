@@ -93,7 +93,11 @@ enum SpeedCheck {
                 let data = try handle.read(upToCount:size)
                 guard data?.count == size else { finish(.unavailable); return }
                 finish(.measured(bytes:size, seconds:ProcessInfo.processInfo.systemUptime - start))
-            case .custom: finish(.unavailable)
+            case .custom:
+                guard let read = item.readSample else { finish(.unavailable); return }
+                let start = ProcessInfo.processInfo.systemUptime
+                try read(size)
+                finish(.measured(bytes:size,seconds:ProcessInfo.processInfo.systemUptime - start))
             }
         }
     }

@@ -21,6 +21,8 @@ import UniformTypeIdentifiers
         try await verifyRetryReport(work)
         try await verifyTransferStart(work)
         try await verifyCameraCancellation(work)
+        try await verifyChunkReader(work)
+        try await verifyMigration(work)
         verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
@@ -928,5 +930,91 @@ extension Tests {
         let names = try fm.contentsOfDirectory(atPath:target.path)
         precondition(!names.contains { $0.hasPrefix(".ipb-") })
         print("Camera and progress cancellation, delayed USB release, late callbacks, repeated stalls, Stop and preserved retries passed")
+    }
+}
+
+// Simulate a USB source without linking the optional AFC library.
+extension Tests {
+    static func verifyChunkReader(_ work: URL) async throws {
+        let root = work.appending(path:"ChunkReader")
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
+        let dest = try Destination(root,source:nil)
+        for mode in ["ok","short","changed","corrupt"] {
+            let item = Media(id:0,name:mode+".JPG",kind:.photo,bytes:4,date:nil,input:.custom { file,transfer in
+                var chunks = [Data([1]),Data([2,3]),Data([4])].makeIterator()
+                if mode == "short" { _ = chunks.next() }
+                try transfer.stream(to:file,read:{ chunks.next() },validate:{
+                    if mode == "changed" { throw Problem("Source changed.") }
+                    if mode == "corrupt" { try Data([4,3,2,1]).write(to:file) }
+                })
+            })
+            let meter = TransferMeter(now:0)
+            do {
+                let saved = try await dest.copyResult(item,timeout:.seconds(1),meter:meter) { _,_ in }
+                let data = try Data(contentsOf:saved.target)
+                precondition(mode == "ok" && data == Data([1,2,3,4]))
+                let measured = meter.sample(now:1)
+                precondition(measured.read == .measured(bytes:4,seconds:1) && measured.write == measured.read)
+            } catch {
+                let reasons = ["short":"Incomplete transfer.","changed":"Source changed.","corrupt":"File verification failed."]
+                precondition(reasons[mode] == error.localizedDescription)
+            }
+        }
+        let paths = try FileManager.default.subpathsOfDirectory(atPath:root.path)
+        precondition(!paths.contains { $0.hasPrefix(".ipb-") })
+        precondition(paths.filter { $0.hasSuffix(".JPG") }.count == 1)
+        print("Chunked source accounting, short read, changed source, checksum mismatch and cleanup passed")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyMigration(_ work: URL) async throws {
+        let root = work.appending(path:"Migration")
+        let state = work.appending(path:"MigrationState")
+        let dir = root.appending(path:"2025/251208_JPG")
+        let fm = FileManager.default
+        try fm.createDirectory(at:dir,withIntermediateDirectories:true)
+        let old = dir.appending(path:"different__2.JPG")
+        try Data([1,2]).write(to:old)
+        try Data([2,1]).write(to:root.appending(path:"wrong.JPG"))
+        try fm.createSymbolicLink(at:root.appending(path:"link.JPG"),withDestinationURL:old)
+        var reads = 0
+        let item = Media(id:0,name:"IMG_E1234.JPG",kind:.photo,bytes:2,date:nil,input:.custom { file,transfer in
+            reads += 1
+            var chunks = [Data([1,2])].makeIterator()
+            try transfer.stream(to:file,read:{ chunks.next() })
+        },receipt:"afc-test",resumeKey:"test",readSample:{ precondition($0 == 2) })
+        let catalog = Catalog(sourceID:"afc:test",items:[item])
+        let speed = try await SpeedCheck.read(catalog)
+        precondition(speed.rate != nil)
+        let dest = try Destination(root,source:nil,receiptRoot:state,reuseByContent:true)
+        let saved = try await dest.copyResult(item,timeout:.seconds(1),meter:TransferMeter()) { _,_ in }
+        precondition(!saved.created && saved.target.path == old.resolvingSymlinksInPath().path && saved.day?.digits == "20251208")
+        let resumed = try Destination(root,source:nil,receiptRoot:state,reuseByContent:true)
+        let created = try await resumed.copy(item,timeout:.seconds(1)) { _,_ in }
+        precondition(!created && reads == 1)
+        try Data([1,3]).write(to:old)
+        let changed = try await resumed.copy(item,timeout:.seconds(1)) { _,_ in }
+        let contents = try Data(contentsOf:old)
+        precondition(changed && reads == 2 && contents == Data([1,3]))
+        let full = try Destination(root,source:nil,receiptRoot:work.appending(path:"Full"),reserveBytes:Int64.max)
+        do {
+            try await Backup(catalog:catalog,destination:full) { _ in }.run()
+            fatalError("Ignored free space reserve")
+        } catch is BackupInterruption {}
+        precondition(reads == 2)
+        let slow = Media(id:1,name:"slow.JPG",kind:.photo,bytes:2,date:nil,input:.custom { file,transfer in
+            var first = true
+            try transfer.stream(to:file,idleLimit:.milliseconds(80),read:{
+                if first { first = false; return Data([1]) }
+                Thread.sleep(forTimeInterval:0.4)
+                return nil
+            })
+        })
+        do {
+            _ = try await dest.copy(slow,timeout:.seconds(1)) { _,_ in }
+            fatalError("Accepted stalled stream")
+        } catch { precondition(error.localizedDescription.contains("stalled")) }
+        print("Content reuse across names and dates, changed copy, free space guard and stream idle timeout passed")
     }
 }

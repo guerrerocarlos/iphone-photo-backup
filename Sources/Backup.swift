@@ -45,6 +45,13 @@ struct BackupFolder {
     }
 }
 
+// A lost connection or low disk space affects the whole queue. Preserve
+// the current item instead of charging every file a failed attempt.
+struct BackupInterruption: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
 /// Reserve names atomically without overwriting existing files.
 /// All media writes take place inside a private scratch directory.
 actor Destination {
@@ -54,10 +61,18 @@ actor Destination {
     private var receipts = [String:Receipt]()
     private var journalError = false
 
-    init(_ url: URL, source: URL?, receiptRoot: URL = URL.applicationSupportDirectory) throws {
+    // During a transport change, the same file may have a different name
+    // or capture day. Index candidates once, but require a fresh hash match.
+    private let candidates: [Int64:[SavedCopy]]?
+    private let reserveBytes: Int64
+
+    init(_ url: URL, source: URL?, receiptRoot: URL = URL.applicationSupportDirectory,
+         reuseByContent: Bool = false, reserveBytes: Int64 = 0) throws {
         validated = try BackupFolder(url, source:source)
         let folder = validated.root
         root = folder
+        self.reserveBytes = reserveBytes
+        candidates = reuseByContent ? try Self.index(folder) : nil
         let volume = try? folder.resourceValues(forKeys:[.volumeUUIDStringKey]).volumeUUIDString
         let id = SHA256.hash(data:Data((folder.path+"|"+(volume ?? "")).utf8)).hex
         journal = receiptRoot.appendingPathComponent("iPhone Photos Backup/Receipts/"+id+".jsonl")
@@ -69,7 +84,37 @@ actor Destination {
         }
     }
 
+    private static func index(_ root: URL) throws -> [Int64:[SavedCopy]] {
+        var result = [Int64:[SavedCopy]]()
+        let files = try Catalog.disk(root)
+        guard files.issues.isEmpty else { throw Problem("Cannot read all existing backup files.") }
+        for item in files.items {
+            guard case .file(let entry) = item.input else { continue }
+            let url = entry.standardizedFileURL
+            let parent = url.deletingLastPathComponent()
+            var day: CaptureDay?
+            if parent.path != root.path {
+                let year = parent.deletingLastPathComponent().lastPathComponent
+                let digits = year.prefix(2) + parent.lastPathComponent.prefix(6)
+                guard let value = CaptureDay(digits:String(digits)),
+                      try value.folder(under:root,name:item.name,create:false)?.path == parent.path else { continue }
+                day = value
+            }
+            result[item.bytes,default:[]].append(SavedCopy(target:url,day:day,created:false))
+        }
+        return result
+    }
+
     nonisolated func check() throws { try validated.check() }
+
+    private nonisolated func checkSpace(for size: Int64) throws {
+        guard reserveBytes > 0 else { return }
+        var stats = statfs()
+        guard statfs(root.path,&stats) == 0,
+              Int64(stats.f_bavail) * Int64(stats.f_bsize) - reserveBytes >= size else {
+            throw BackupInterruption("Check free space on the backup drive before resuming.")
+        }
+    }
 
     func writeFailureReport(_ failures: [String]) throws -> URL {
         try check()
@@ -136,6 +181,16 @@ actor Destination {
     private func publish(_ item: Media, staged: URL, day: CaptureDay, size: Int64, hash: String) throws -> SavedCopy {
         try Task.checkCancellation()
         try check()
+        if let matches = candidates?[size] {
+            for match in matches {
+                try Task.checkCancellation()
+                let name = match.target.lastPathComponent
+                if let day = match.day, try day.folder(under:root,name:name,create:false) == nil { continue }
+                guard (try? Self.size(match.target)) == size, try Self.hash(match.target) == hash else { continue }
+                record(item,target:match.target,day:match.day,size:size,hash:hash)
+                return match
+            }
+        }
         // Devices without a usable receipt may still match an older flat backup.
         switch item.input {
         case .file: break // Checked before streaming.
@@ -215,6 +270,7 @@ actor Destination {
         }
         try Task.checkCancellation()
         let fm = FileManager.default
+        try checkSpace(for:item.bytes)
         let stage = root.appendingPathComponent(".ipb-"+UUID().uuidString,isDirectory:true)
         try fm.createDirectory(at:stage,withIntermediateDirectories:false)
         defer { try? fm.removeItem(at:stage) }
@@ -310,7 +366,7 @@ actor Backup {
             } catch {
                 // A blocked device has not attempted this file. Keep it at
                 // the head of the queue, including across an app restart.
-                if error is CameraDownloads.Unresponsive { throw error }
+                if error is CameraDownloads.Unresponsive || error is BackupInterruption { throw error }
                 // Stopping or losing the destination doesn't consume an attempt.
                 try Task.checkCancellation()
                 try destination.check()
