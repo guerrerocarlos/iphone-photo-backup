@@ -75,7 +75,7 @@ enum SpeedCheck {
         return try await sample { finish in
             guard let item, size > 0 else { finish(.unavailable); return }
             switch item.input {
-            case .camera(let file):
+            case .camera(let file,_):
                 let start = ProcessInfo.processInfo.systemUptime
                 file.requestReadData(atOffset:0, length:Int64(size)) { data, error in
                     guard error == nil, data?.count == size else { finish(.unavailable); return }

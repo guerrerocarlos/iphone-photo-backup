@@ -36,6 +36,10 @@ extension Model {
             return .init("Destination disconnected", "externaldrive.badge.exclamationmark", "Reconnect the drive",
                          "Choose the same backup folder again. The app will look for saved progress.")
         }
+        if running && active?.status == "Waiting" {
+            return .init("Waiting for camera", "clock", "Finishing a cancelled read",
+                         "The previous transfer is still closing. The next file keeps its full three seconds to start.")
+        }
         switch phase {
         case .preparing:
             return .init("Preparing backup…", "folder", "Checking the destination",

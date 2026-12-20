@@ -2,6 +2,27 @@ import Foundation
 import CryptoKit
 import ImageCaptureCore
 
+/// Shared by one camera catalog, including Stop / Resume. Order device-wide
+/// cancellation before submitting another file, even if requestDownload itself
+/// blocks. No camera call runs under the transfer lock or on the UI thread.
+final class CameraDownloads: @unchecked Sendable {
+    fileprivate let queue = DispatchQueue(label:"camera.download",qos:.utility)
+    // Access these only on queue. A cancellation callback can arrive
+    // before the USB driver is ready to service the next request.
+    fileprivate var recovering = false
+    fileprivate var current: Request?
+    fileprivate final class Request { var progress: Progress? }
+
+    let recoveryLimit: Duration
+    init(recoveryLimit: Duration = .seconds(65)) { self.recoveryLimit = recoveryLimit }
+
+    struct Unresponsive: LocalizedError {
+        var errorDescription: String? {
+            "The camera did not respond after cancellation. Reconnect it and resume the backup."
+        }
+    }
+}
+
 /// One owner for completion, cancellation and the inactivity timer. Never wait
 /// on a stuck device delegate or let a late callback publish a partial file.
 final class Transfer: @unchecked Sendable {
@@ -10,6 +31,10 @@ final class Transfer: @unchecked Sendable {
     private var waiter: CheckedContinuation<String?,Error>?
     private var timer: Task<Void,Never>?
     private var handle: Progress?
+    private var cancelCamera: (() -> Void)?
+    private var waitingUntil: ContinuousClock.Instant?
+    private var submittedAt: ContinuousClock.Instant?
+    private var waiting: (() -> Void)?
     private let meter: TransferMeter
     private var received: Int64 = 0
     private var current: Int64 = 0
@@ -23,7 +48,10 @@ final class Transfer: @unchecked Sendable {
     private var path: URL?
     private var report: ((Int64) -> Void)?
 
-    init(meter: TransferMeter) { self.meter = meter }
+    init(meter: TransferMeter, waiting: @escaping () -> Void = {}) {
+        self.meter = meter
+        self.waiting = waiting
+    }
 
     // Per-attempt high-water marks prevent duplicate ticks and the final size
     // reconciliation from counting the same bytes twice. Called under lock.
@@ -58,7 +86,7 @@ final class Transfer: @unchecked Sendable {
                     while !Task.isCancelled {
                         let sample = min(ContinuousClock.now + .milliseconds(250),deadline)
                         do { try await Task.sleep(until:sample,clock:.continuous) } catch { return }
-                        guard let next = self?.tick(startDeadline) else { return }
+                        guard let next = self?.tick(startDeadline,timeout:timeout) else { return }
                         deadline = next
                     }
                 }
@@ -69,21 +97,19 @@ final class Transfer: @unchecked Sendable {
                         switch item.input {
                         case .file(let url): try stream(url, file)
                         case .custom(let start): try start(file, self)
-                        case .camera(let camera):
+                        case .camera(let camera,let downloads):
                             let options: [ICDownloadOption:Any] = [
                                 .downloadsDirectoryURL:folder, .saveAsFilename:item.name,
                                 .overwrite:false, .deleteAfterSuccessfulDownload:false, .sidecarFiles:false
                             ]
-                            let progress = camera.requestDownload(options: options) { [weak self] saved,error in
-                                if let error { self?.finish(.failure(error)) }
-                                else if saved == item.name { self?.finish(.success(nil)) }
-                                else { self?.finish(.failure(Problem("Unexpected download name."))) }
+                            let name = item.name
+                            requestCameraDownload(on:downloads,cancel:{ camera.device?.cancelDownload() }) { finish in
+                                camera.requestDownload(options:options) { saved,error in
+                                    if let error { finish(.failure(error)) }
+                                    else if saved == name { finish(.success(nil)) }
+                                    else { finish(.failure(Problem("Unexpected download name."))) }
+                                }
                             }
-                            lock.lock()
-                            let cancel = done
-                            if !done { handle = progress }
-                            lock.unlock()
-                            if cancel { progress?.cancel() }
                         }
                     } catch { finish(.failure(error)) }
                 }
@@ -91,13 +117,44 @@ final class Transfer: @unchecked Sendable {
         } onCancel: { self.finish(.failure(CancellationError()), cancel: true) }
     }
 
+    func requestCameraDownload(on downloads: CameraDownloads, cancel: @escaping () -> Void,
+                               start: @escaping (@escaping (Result<String?,Error>) -> Void) -> Progress?) {
+        let request = CameraDownloads.Request()
+        lock.lock()
+        defer { lock.unlock() }
+        guard !done else { return }
+        waitingUntil = .now + downloads.recoveryLimit
+        cancelCamera = {
+            downloads.queue.async {
+                guard downloads.current === request else { return }
+                downloads.recovering = true
+                cancel()
+                request.progress?.cancel()
+                downloads.current = nil
+            }
+        }
+        downloads.queue.async { [self] in
+            lock.lock()
+            guard !done else { lock.unlock(); return }
+            submittedAt = .now
+            if !downloads.recovering { waitingUntil = nil }
+            downloads.recovering = false
+            downloads.current = request
+            lock.unlock()
+            let progress = start { [weak self] result in self?.finish(result) }
+            request.progress = progress
+            lock.withLock { if !done { handle = progress } }
+        }
+    }
+
     private var finished: Bool { lock.withLock { done } }
     // Sample at the deadline too, in case bytes arrived since the last UI update.
-    private func tick(_ startDeadline: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+    private func tick(_ startDeadline: ContinuousClock.Instant, timeout: Duration) -> ContinuousClock.Instant? {
         let (handle,path) = lock.withLock { (self.handle,self.path) }
         let units = handle?.completedUnitCount ?? 0
         let fraction = handle?.fractionCompleted ?? 0
-        let length = path.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber }?.int64Value ?? 0
+        let size = path.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber }?.int64Value
+        let length = size ?? 0
         lock.lock()
         guard !done else { lock.unlock(); return nil }
         if !streaming {
@@ -113,7 +170,27 @@ final class Transfer: @unchecked Sendable {
             let staged = reserved ? estimate : length
             observe(read:max(staged,estimate), written:staged)
         }
-        let deadline = lastProgress.map { $0 + Self.stallTimeout } ?? startDeadline
+        // Image Capture serializes USB reads. It may accept the next request
+        // immediately but leave it queued behind a cancelled read. Wait for
+        // this request's own staging file or progress before starting its
+        // clock. A zero-byte file starts the clock, never counts as data.
+        if let limit = waitingUntil {
+            if submittedAt != nil && (size != nil || lastProgress != nil) {
+                waitingUntil = nil
+                submittedAt = .now
+            } else if ContinuousClock.now >= limit {
+                finishLocked(.failure(CameraDownloads.Unresponsive()),cancel:true)
+                return nil
+            } else {
+                let notify = waiting
+                waiting = nil
+                lock.unlock()
+                notify?()
+                return limit
+            }
+        }
+        let firstByteDeadline = submittedAt.map { $0 + timeout } ?? startDeadline
+        let deadline = lastProgress.map { $0 + Self.stallTimeout } ?? firstByteDeadline
         if ContinuousClock.now >= deadline {
             let reason = lastProgress == nil ? "No data received before timeout." : "Transfer stalled for 60 seconds."
             finishLocked(.failure(Problem(reason)),cancel:true)
@@ -164,13 +241,12 @@ final class Transfer: @unchecked Sendable {
     // or device callback cannot race the timeout decision.
     private func finishLocked(_ result: Result<String?,Error>, cancel: Bool) {
         done = true
-        let continuation = waiter, progress = handle
+        let continuation = waiter
+        if cancel { cancelCamera?() }
+        cancelCamera = nil
         waiter = nil; handle = nil; report = nil
         timer?.cancel(); timer = nil
         lock.unlock()
         continuation?.resume(with: result)
-        if cancel, let progress {
-            DispatchQueue.global(qos:.utility).async { progress.cancel() }
-        }
     }
 }

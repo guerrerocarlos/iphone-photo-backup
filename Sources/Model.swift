@@ -251,6 +251,11 @@ struct Activity: Identifiable {
             }
             if pass > 0 && phase == .copying { phase = .retrying }
             active = Activity(item)
+        case .waitingForCamera(let id):
+            guard active?.id == id else { return }
+            active?.status = "Waiting"
+            objectWillChange.send()
+            return
         case .progress(let id,let n,let checking):
             guard active?.id == id else { return }
             active?.bytes = n

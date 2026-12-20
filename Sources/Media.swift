@@ -28,7 +28,7 @@ enum Kind: String {
 
 struct Media: Identifiable {
     enum Input {
-        case camera(ICCameraFile)
+        case camera(ICCameraFile, CameraDownloads)
         case file(URL)
         case custom((URL, Transfer) throws -> Void)
     }
@@ -46,7 +46,7 @@ struct Media: Identifiable {
         let location: String
         switch input {
         case .file(let url): location = url.path
-        case .camera(let file): location = (file.parentFolder?.name.map { $0 + "/" } ?? "") + name
+        case .camera(let file,_): location = (file.parentFolder?.name.map { $0 + "/" } ?? "") + name
         case .custom: location = name
         }
         return location + " — " + reason
@@ -97,13 +97,14 @@ struct Catalog {
 
     static func camera(_ objects: [ICCameraItem], device: String?) throws -> Catalog {
         var result = Catalog(sourceID:device.flatMap { $0.isEmpty ? nil : "camera:" + $0 })
+        let downloads = CameraDownloads()
         var seen = Set<String>()
         for object in objects {
             try Task.checkCancellation()
             guard let file = object as? ICCameraFile, let name = file.name, let kind = Kind.detect(name) else { continue }
             let date = file.fileCreationDate ?? file.fileModificationDate ?? file.creationDate ?? file.modificationDate
             var item = Media(id: result.items.count, name: name, kind: kind, bytes: max(0,file.fileSize),
-                             date: date, input: .camera(file))
+                             date: date, input: .camera(file,downloads))
             if let device, !device.isEmpty, let date, item.bytes > 0 {
                 let fields = [device, file.parentFolder?.name ?? "", name, String(date.timeIntervalSince1970), String(item.bytes)]
                 let key = SHA256.hash(data: Data(fields.joined(separator:"\0").utf8)).hex

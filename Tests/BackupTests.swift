@@ -20,6 +20,7 @@ import UniformTypeIdentifiers
         try await verifyDurableResume(work)
         try await verifyRetryReport(work)
         try await verifyTransferStart(work)
+        try await verifyCameraCancellation(work)
         verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
@@ -828,5 +829,104 @@ extension Tests {
             "Photo-0.jpg — Earlier failure", "Photo-1.jpg — Still unreadable", "Photo-2.jpg — Still unreadable"
         ])
         print("Resumed retry passes preserve earlier failures and include each file once in the report")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyCameraCancellation(_ work: URL) async throws {
+        let fm = FileManager.default
+        let target = work.appending(path:"CameraCancel")
+        let state = work.appending(path:"CameraState")
+        try fm.createDirectory(at:target,withIntermediateDirectories:false)
+        let dest = try Destination(target,source:nil,receiptRoot:state)
+        let downloads = CameraDownloads(recoveryLimit:.seconds(5))
+        let lock = NSLock()
+        let progress = Progress(totalUnitCount:2)
+        var attempts = 0, cancelled = 0
+        var late: ((Result<String?,Error>) -> Void)?
+        let stalled = Media(id:0,name:"Stalled.jpg",kind:.photo,bytes:2,date:nil,input:.custom { file,transfer in
+            transfer.requestCameraDownload(on:downloads,cancel:{
+                lock.withLock { cancelled += 1 }
+                // Acknowledgement can precede the actual USB release.
+                late?(.failure(CancellationError()))
+            }) { finish in
+                attempts += 1
+                if attempts == 1 {
+                    late = finish
+                    try! Data().write(to:file)
+                    return progress
+                }
+                try! Data([3,4]).write(to:file)
+                finish(.success(nil))
+                return nil
+            }
+        })
+        let next = Media(id:1,name:"Next.jpg",kind:.photo,bytes:2,date:nil,input:.custom { file,transfer in
+            transfer.requestCameraDownload(on:downloads,cancel:{ fatalError("Cancelled a queued file") }) { finish in
+                precondition(lock.withLock { cancelled == 1 } && progress.isCancelled)
+                // Reproduce the 20 consecutive timeouts seen on the iPhone at 1/30 scale.
+                let oldCallback = late
+                DispatchQueue.global().asyncAfter(deadline:.now() + .seconds(2)) {
+                    oldCallback?(.success(nil))
+                    try! Data([1,2]).write(to:file)
+                    finish(.success(nil))
+                }
+                return nil
+            }
+        })
+        let model = Model(stateRoot:state)
+        model.phase = .copying
+        var order = [Int](), missed = [Int](), finished = [Int]()
+        var sawWaiting = false
+        try await Backup(catalog:Catalog(items:[stalled,next]),destination:dest,timeout:.milliseconds(100)) { event in
+            model.event(event)
+            switch event {
+            case .began(let item,_): order.append(item.id)
+            case .failed(let item,_,_): missed.append(item.id)
+            case .finished(let item,_): finished.append(item.id)
+            case .waitingForCamera(let id):
+                precondition(id == 1 && model.status == "Waiting for camera")
+                sawWaiting = true
+            default: break
+            }
+        }.run()
+        precondition(sawWaiting && order == [0,1,0] && missed == [0] && finished == [1,0])
+        precondition(lock.withLock { cancelled == 1 })
+        let copied = try Data(contentsOf:target.appending(path:"0000/000000_JPG/Next.jpg"))
+        precondition(copied == Data([1,2]))
+
+        // A second actual stall must still time out once its own file opens.
+        // A driver that never accepts the third file must not consume it.
+        let stuck = CameraDownloads(recoveryLimit:.milliseconds(550))
+        var catalog = Catalog(sourceID:"camera:blocked")
+        var nilHandleCancels = 0
+        for id in 0..<3 {
+            catalog.add(Media(id:id,name:"Item-\(id).jpg",kind:.photo,bytes:2,date:nil,input:.custom { file,transfer in
+                transfer.requestCameraDownload(on:stuck,cancel:{ lock.withLock { nilHandleCancels += 1 } }) { _ in
+                    if id < 2 { try! Data().write(to:file) }
+                    return nil
+                }
+            },resumeKey:"item-\(id)"))
+        }
+        let plan = try ResumePlan.load(catalog,folder:dest.validated,state:state)!
+        var failed = [Int]()
+        let backup = Backup(catalog:catalog,destination:dest,timeout:.milliseconds(90),plan:plan) { event in
+            if case .failed(let item,_,_) = event { failed.append(item.id) }
+        }
+        do { try await backup.run(); fatalError("Unresponsive camera consumed the queue") }
+        catch is CameraDownloads.Unresponsive {}
+        precondition(failed == [0,1] && lock.withLock { nilHandleCancels >= 2 })
+        let restored = try ResumePlan.load(catalog,folder:dest.validated,state:state)!
+        precondition(restored.queues[0].map(\.id) == [2] && restored.queues[1].map(\.id) == [0,1])
+
+        // Stop must remain available even while waiting for the USB service.
+        let stop = Task { try await backup.run() }
+        try await Task.sleep(for:.milliseconds(170))
+        stop.cancel()
+        do { try await stop.value; fatalError("Stop ignored") } catch is CancellationError {}
+        precondition(failed == [0,1])
+        let names = try fm.contentsOfDirectory(atPath:target.path)
+        precondition(!names.contains { $0.hasPrefix(".ipb-") })
+        print("Camera and progress cancellation, delayed USB release, late callbacks, repeated stalls, Stop and preserved retries passed")
     }
 }

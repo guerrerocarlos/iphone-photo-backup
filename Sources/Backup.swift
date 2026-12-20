@@ -178,6 +178,7 @@ actor Destination {
     }
 
     nonisolated func copyResult(_ item: Media, timeout: Duration, meter: TransferMeter,
+                                waiting: @escaping () -> Void = {},
                                 update: @escaping (Int64,Bool) -> Void) async throws -> SavedCopy {
         try check()
         guard Kind.detect(item.name) != nil else { throw Problem("Invalid media name.") }
@@ -219,7 +220,7 @@ actor Destination {
         defer { try? fm.removeItem(at:stage) }
         let file = stage.appendingPathComponent(item.name)
         update(0,false)
-        let transfer = Transfer(meter:meter)
+        let transfer = Transfer(meter:meter,waiting:waiting)
         let originalHash = try await transfer.run(item,in:stage,timeout:timeout) { update($0,false) }
         try Task.checkCancellation()
         let size = try Self.size(file)
@@ -238,6 +239,7 @@ actor Destination {
 
 enum Event {
     case began(Media,Int)
+    case waitingForCamera(Int)
     case progress(Int,Int64,Bool)
     case finished(Media,Bool)
     case failed(Media,String,Bool)
@@ -298,12 +300,17 @@ actor Backup {
             await emit(.began(item,pass))
             do {
                 try Task.checkCancellation()
-                let result = try await destination.copyResult(item,timeout:timeout,meter:meter) { [emit] bytes, checking in
+                let result = try await destination.copyResult(item,timeout:timeout,meter:meter,waiting:{ [emit] in
+                    Task { @MainActor in emit(.waitingForCamera(item.id)) }
+                }) { [emit] bytes, checking in
                     Task { @MainActor in emit(.progress(item.id,bytes,checking)) }
                 }
                 await persist { try $0.record(item,result:result) }
                 await emit(.finished(item,result.created))
             } catch {
+                // A blocked device has not attempted this file. Keep it at
+                // the head of the queue, including across an app restart.
+                if error is CameraDownloads.Unresponsive { throw error }
                 // Stopping or losing the destination doesn't consume an attempt.
                 try Task.checkCancellation()
                 try destination.check()

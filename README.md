@@ -88,6 +88,7 @@ The app scans the camera and checks the destination. It starts copying only if i
 ## Verification and retries
 
 - If **no data arrives in the first 3 seconds** of a transfer, the app sets the file aside and moves on. Once data starts arriving, there is no limit on total transfer time. The app still skips a started transfer if it makes no further progress for 60 seconds.
+- On a camera timeout the app asks both the camera and Image Capture to cancel. Some USB reads continue until macOS releases the device. During **Waiting for camera**, the next file keeps its full three seconds to start once Image Capture opens its temporary file or reports progress. If there is no response within 65 seconds, the backup pauses with an error. Reconnect the camera and resume with the same folder. The waiting file keeps its place and retry count.
 - After the first pass, the app retries missed files once each, then gives any remaining files one final attempt. Each retry starts from the beginning with the same three-second check for the first data. The app discards partial copies.
 - If files still fail, the app saves a timestamped `Failed Files … .txt` report in the backup folder with each source file and its last error. Open **Issues → Show Failed Files Report in Finder** to locate it. Successful backups leave previous reports in place and create no new report.
 - Each transfer uses a private staging folder on the destination. The app checks file size when available and computes SHA-256. For disk sources it also compares the hash of the source stream with the staged copy.
