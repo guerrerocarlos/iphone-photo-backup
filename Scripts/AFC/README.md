@@ -1,4 +1,6 @@
-# Apple File Conduit experiment
+# Apple File Conduit developer tools
+
+The standard app now detects AFC automatically. These separate tools force AFC for diagnostics. The app and trial use the same AFC checkpoint for a given phone and backup folder.
 
 This separate Apple Silicon build uses a trusted USB connection through libimobiledevice. It reads local photos and videos in DCIM and looks for full-size edits in `PhotoData/Mutations/DCIM/*/*/Adjustments/FullSizeRender.*`. It opens files read-only. The layout can vary by iOS version. The counts can differ from Image Capture, especially for burst photos, edits and companion videos. Cloud-only originals, library metadata, albums and sidecars are outside this experiment.
 

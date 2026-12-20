@@ -1,6 +1,6 @@
 # iPhone Photos Backup
 
-Copy photos and videos from an iPhone, iPad, camera, SD card or folder to a drive on your Mac. The app uses macOS Image Capture and the filesystem directly. All transfers stay local and the app leaves the source files in place.
+Copy photos and videos from an iPhone, iPad, camera, SD card or folder to a drive on your Mac. The app prefers Apple File Conduit (AFC) on supported USB devices and uses Image Capture (PTP) or direct filesystem access for other sources. All transfers stay local and the app leaves the source files in place.
 
 ## Install with Homebrew
 
@@ -38,6 +38,14 @@ The bottom of **Sources** explains the current step and what to do next. It show
 
 The app copies the photos and videos that the device makes available to macOS. An iCloud-only original may be missing. Live Photo images and movies are separate files when the phone exposes both. Albums, edit sidecars and library databases are outside the backup. Folder scans skip hidden files, symlinks and package contents.
 
+## iPhone and iPad connections
+
+Select an unlocked, trusted USB device. The app matches the selected device by USB identity, checks its local media and tries a read-only sample. The selected row shows **AFC** or **PTP**. If identification is ambiguous, access fails, no usable files are listed or discovery makes no progress for ten seconds, the app uses Image Capture. Refresh retries automatic detection.
+
+AFC reads local DCIM files and available full-size edits. Image Capture can expose a different set of items, particularly edits, bursts and companion videos. Neither method downloads cloud-only originals. An interrupted AFC connection keeps its own queue. Reconnect, unlock and refresh to continue. The app never changes protocols during a running backup.
+
+**Continuing an older backup.** To resume an existing PTP queue exactly, Control-click the phone under Sources and choose **Use Image Capture (PTP)**, then choose the same destination. The first AFC backup into that folder can reread media to compare contents, even with different filenames. Matching SHA-256 hashes allow the app to reuse existing copies. The dedicated AFC trial and the standard app share AFC checkpoints. Run only one backup to a folder at a time.
+
 ## How files are organized
 
 New photos and videos go under `YYYY/YYMMDD_EXT/` in the selected backup folder. The folder uses the uppercase extension. The original filename keeps its spelling.
@@ -59,7 +67,7 @@ Use **Test Read** once the source scan finds a photo or video, even before choos
 
 If either speed is below 10 MB/s, check the cables, try a direct USB port and click **Test Both**. If you disconnect a device, reselect it after reconnecting and choose the same backup folder to look for saved progress. You can still click **Start Backup** to proceed at the available speed. A slow result alone cannot identify a faulty cable.
 
-During backup, **Drive Speed** shows a rolling five-second average for reads and writes, refreshed twice per second. For folders, these are the bytes read from the source and accepted by the destination. For cameras and phones, the app estimates rates using Image Capture progress and the growing temporary file. Some devices report both together or in bursts, so rates can match or briefly drop to zero.
+During backup, **Drive Speed** shows a rolling five-second average for reads and writes, refreshed twice per second. For folders and AFC, these are the bytes read from the source and accepted by the destination. For PTP, the app estimates rates using Image Capture progress and the growing temporary file. Some devices report both together or in bursts, so rates can match or briefly drop to zero.
 
 Verification and skipped files add no transfer bytes. Time spent checking files or waiting on a device still affects the average. Retries count the data transferred again. When the backup finishes or stops, the last speed test results return. You can run another test whenever copying is idle. Canceling a repeat test keeps the previous results. Changing one side clears its measurement and keeps the other result. A speed test never starts a backup or resets the transfer history.
 
@@ -87,25 +95,26 @@ The app scans the camera and checks the destination. It starts copying only if i
 
 ## Verification and retries
 
-- If **no data arrives in the first 3 seconds** of a transfer, the app sets the file aside and moves on. Once data starts arriving, there is no limit on total transfer time. The app still skips a started transfer if it makes no further progress for 60 seconds.
+- If **no data arrives in the first 3 seconds** of a transfer, the app sets the file aside and moves on. Once data starts arriving, there is no limit on total transfer time. The inactivity limit after a transfer starts is 3 seconds for AFC and 60 seconds for other sources. An unavailable AFC connection interrupts the queue so it can be resumed after reconnecting. AFC leaves at least 5 GiB free beyond the next staged file.
 - On a camera timeout the app asks both the camera and Image Capture to cancel. Some USB reads continue until macOS releases the device. During **Waiting for camera**, the next file keeps its full three seconds to start once Image Capture opens its temporary file or reports progress. If there is no response within 65 seconds, the backup pauses with an error. Reconnect the camera and resume with the same folder. The waiting file keeps its place and retry count.
 - After the first pass, the app retries missed files once each, then gives any remaining files one final attempt. Each retry starts from the beginning with the same three-second check for the first data. The app discards partial copies.
 - If files still fail, the app saves a timestamped `Failed Files … .txt` report in the backup folder with each source file and its last error. Open **Issues → Show Failed Files Report in Finder** to locate it. Successful backups leave previous reports in place and create no new report.
-- Each transfer uses a private staging folder on the destination. The app checks file size when available and computes SHA-256. For disk sources it also compares the hash of the source stream with the staged copy.
+- Each transfer uses a private staging folder on the destination. The app checks file size when available and computes SHA-256. For disk and AFC sources it also compares the hash of the source stream with the staged copy.
 - Within each dated folder, matching content under the same name is reused. Different content gets a suffix such as `IMG_0123__2.HEIC`. Existing files are never overwritten.
 - For devices with stable identifiers, local receipts associate the device and file details with a saved name, size and hash. During a full comparison the app rechecks that hash before skipping a download. Without a matching receipt it may need to transfer the file again to compare contents. Receipts live in `~/Library/Application Support/iPhone Photos Backup/Receipts/` on this Mac.
 
 ## Build and test
 
-Use a recent Swift toolchain and macOS SDK on an Apple Silicon Mac. The standard build has no third-party dependencies. The separate [experimental AFC build](Scripts/AFC/README.md) uses libimobiledevice for direct USB reads from an iPhone or iPad.
+Use a recent Swift toolchain and macOS SDK on an Apple Silicon Mac. The build bundles [libimobiledevice](https://libimobiledevice.org/) and its dynamic dependencies with their license files. End users do not need Homebrew for AFC. The [standalone trial](Scripts/AFC/README.md) remains available for testing.
 
 ```sh
+brew install libimobiledevice
 ./test.sh
 ./build.sh --dmg
 open "dist/iPhone Photos Backup.app"
 ```
 
-The test suite uses temporary folders and simulated device callbacks. For a hardware check, use a trusted phone with a known photo and video, interrupt a transfer, rerun into the same folder and verify the saved files. Run `Scripts/preview.sh` to render the interface with example data.
+The test suite uses temporary folders, a simulated two-phone AFC service and simulated Image Capture callbacks. For a hardware check, use a trusted phone with a known photo and video, interrupt a transfer, rerun into the same folder and verify the saved files. Run `Scripts/preview.sh` to render the interface with example data.
 
 For a release, update `VERSION`, run the tests and build with `--dmg`. Attach the versioned ARM64 tarball, DMG, DMG checksum and `SHA256SUMS.txt` from `dist/` to the matching GitHub release tagged `v<VERSION>`. As soon as the release and its assets are public, start the shared tap update. It verifies the archive and checksum manifest and tests installation on macOS before updating the formula.
 

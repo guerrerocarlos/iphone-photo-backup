@@ -88,6 +88,10 @@ extension Model {
                          "Check the connection and access permissions, then select the source again.")
         }
         if scanning {
+            if transport == .afc {
+                return .init("Reading device library…", "cable.connector", "Checking AFC access",
+                             "Keep your device unlocked. If direct access is unavailable, the app will try Image Capture.")
+            }
             if source?.url != nil {
                 return .init("Finding photos and videos…", "folder", "Scanning folders",
                              "The app is looking through subfolders. The photo and video counts will appear when it finishes.")

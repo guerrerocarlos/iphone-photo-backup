@@ -9,6 +9,7 @@ struct Device: Identifiable {
     var camera: ICCameraDevice?
     var url: URL?
     var load: (() throws -> Catalog)?
+    var preferredAFC: AFCScan.Loader?
 }
 
 enum SourceState: Equatable {
@@ -81,7 +82,13 @@ final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowser
         guard let camera = device as? ICCameraDevice, !cameras.contains(where: { $0.camera === camera }) else { return }
         let name = camera.name ?? "USB camera"
         let symbol = name.lowercased().contains("ipad") ? "ipad" : name.lowercased().contains("iphone") || camera.isAccessRestrictedAppleDevice ? "iphone" : "camera"
-        cameras.append(Device(id:"camera-"+String(ObjectIdentifier(camera).hashValue),name:name,icon:symbol,camera:camera))
+        var source = Device(id:"camera-"+String(ObjectIdentifier(camera).hashValue),name:name,icon:symbol,camera:camera)
+        if camera.usbVendorID == 0x05ac || symbol == "iphone" || symbol == "ipad" {
+            let identifiers = [camera.serialNumberString,camera.uuidString,camera.persistentIDString].compactMap { $0 }
+            let selected = AFCIdentity(identifiers:identifiers,location:camera.usbLocationID)
+            source.preferredAFC = { progress in try AFCReader(matching:selected).scan(progress:progress) }
+        }
+        cameras.append(source)
     }
     func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) { didRemove(device) }
     func didRemove(_ device: ICDevice) {
@@ -112,7 +119,7 @@ final class Devices: NSObject, ObservableObject, @preconcurrency ICDeviceBrowser
     func cameraDeviceDidRemoveAccessRestriction(_ camera: ICDevice) {
         if let camera = camera as? ICCameraDevice, camera === opened {
             status?(.reading)
-            if ready { catalog(camera) }
+            if ready, camera === opened { catalog(camera) }
         }
     }
     func cameraDeviceDidEnableAccessRestriction(_ camera: ICDevice) {

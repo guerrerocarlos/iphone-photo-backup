@@ -25,6 +25,8 @@ struct Activity: Identifiable {
     @Published var sourceState: SourceState = .idle
     @Published private(set) var destinationLost = false
     @Published var catalog = Catalog()
+    enum Transport: String { case afc = "AFC", ptp = "PTP" }
+    @Published private(set) var transport: Transport?
     enum Phase { case idle, preparing, resuming, copying, retrying, stopping, stopped, complete, interrupted }
     @Published var phase: Phase = .idle
     var scanning: Bool { sourceState == .reading }
@@ -67,6 +69,7 @@ struct Activity: Identifiable {
     private(set) var copied = 0, existing = 0, failed = 0
     private(set) var bytes: Int64 = 0
     private var scan: Task<Catalog, Error>?
+    private var forcePTP = false
     private var job: Task<Void,Never>?
     private var generation = UUID()
     private var lastUpdate = ContinuousClock.now
@@ -81,7 +84,7 @@ struct Activity: Identifiable {
         devices.didLose = { [weak self] in self?.deviceLost($0) }
         devices.status = { [weak self] state in self?.sourceNotice(state) }
         devices.didCatalog = { [weak self] items,id in
-            guard let self, self.source?.camera != nil, !self.attempted else { return }
+            guard let self, self.transport == .ptp, self.source?.camera != nil, !self.attempted else { return }
             self.read { try Catalog.camera(items,device:id) }
         }
         devices.start(alternate:alternate)
@@ -115,7 +118,7 @@ struct Activity: Identifiable {
     }
 
     func resumeSavedCameraBackup(in destination: URL) async {
-        guard !Task.isCancelled, catalog.sourceID?.hasPrefix("camera:") == true,
+        guard !Task.isCancelled, (catalog.sourceID?.hasPrefix("camera:") == true || catalog.sourceID?.hasPrefix("afc:") == true),
               total > 0, !attempted, output == nil else { return }
         await startAfterSpeedCheck(in:destination,requireCheckpoint:true)
     }
@@ -141,6 +144,8 @@ struct Activity: Identifiable {
             scan?.cancel()
             sourceState = .disconnected
             source = nil
+            transport = nil
+            if catalog.sourceID?.hasPrefix("afc:") == true { catalog = Catalog() }
         }
         if affected(output) {
             disconnected()
@@ -151,7 +156,11 @@ struct Activity: Identifiable {
     }
 
     func sourceNotice(_ state: SourceState) {
-        guard source != nil else { return }
+        guard let source, transport != .afc else { return }
+        if !attempted, !forcePTP, sourceState == .locked, state == .reading, source.preferredAFC != nil {
+            select(source)
+            return
+        }
         if attempted {
             // A device unlock must not replace an active catalog or a completed summary.
             // Explicitly selecting or refreshing a source resets the phase first.
@@ -191,7 +200,7 @@ struct Activity: Identifiable {
         testSpeed(missingOnly:true)
     }
 
-    func select(_ device: Device) {
+    func select(_ device: Device, usePTP: Bool = false) {
         guard !running else { return }
         generation = UUID()
         scan?.cancel()
@@ -200,31 +209,48 @@ struct Activity: Identifiable {
         reset()
         source = device
         sourceState = .reading
+        transport = nil
+        forcePTP = usePTP
+        if !usePTP, let preferred = device.preferredAFC {
+            // During Refresh keep an already open fallback session until AFC
+            // succeeds. A late close callback must not detach the next scan.
+            if devices.opened !== device.camera { devices.open(nil) }
+            transport = .afc
+            read({ try await AFCScan.catalog(load:preferred) }, fallback:device)
+        } else { openStandard(device) }
+    }
+
+    private func openStandard(_ device:Device) {
+        transport = device.camera != nil || device.preferredAFC != nil ? .ptp : nil
         devices.open(device.camera)
         if let load = device.load { read(load) }
         else if let url = device.url { read { try Catalog.disk(url) } }
     }
 
-    private func read(_ load: @escaping () throws -> Catalog) {
+    private func read(_ load: @escaping () async throws -> Catalog, fallback:Device? = nil) {
         scan?.cancel()
         clearRead()
         plan = nil
         sourceState = .reading
         let token = UUID()
         generation = token
-        let task = Task.detached(priority:.userInitiated) { try load() }
+        let task = Task.detached(priority:.userInitiated) { try await load() }
         scan = task
         Task {
             let result = await task.result
             guard token == generation else { return }
+            scan = nil
             switch result {
             case .success(let catalog):
+                if transport == .afc { devices.open(nil) }
                 self.catalog = catalog
                 issues = catalog.issues
                 guard sourceState != .locked else { return }
                 sourceState = .idle
                 testSpeed(missingOnly:true)
-            case .failure(let error): sourceState = .failed(error.localizedDescription)
+            case .failure(let error):
+                if let fallback { openStandard(fallback) }
+                else { sourceState = .failed(error.localizedDescription) }
             }
         }
     }

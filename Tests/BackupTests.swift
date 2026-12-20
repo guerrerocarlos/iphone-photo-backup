@@ -23,6 +23,7 @@ import UniformTypeIdentifiers
         try await verifyCameraCancellation(work)
         try await verifyChunkReader(work)
         try await verifyMigration(work)
+        try await verifyAFCSelection(work)
         verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
         try Data([2,3]).write(to:folder.appendingPathComponent("IMG_01.HEIC"))
@@ -1038,5 +1039,88 @@ extension Tests {
         precondition(completed == 3)
         print("Next request waits for previous stream to close")
         print("Content reuse across names and dates, changed copy, free space guard and stream idle timeout passed")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyAFCSelection(_ work: URL) async throws {
+        let selected = AFCIdentity(identifiers:["000080301234"],location:0)
+        precondition(selected.match(["other"]) == nil)
+        precondition(selected.match(["000080301234","00008030-1234"]) == nil)
+        precondition(AFCIdentity(identifiers:[],location:0).match(["only"]) == nil)
+
+        let model = Model(stateRoot:work.appending(path:"AFCState"))
+        let fallback = { Catalog(sourceID:"camera:ptp") }
+        var phone = Device(id:"mobile",name:"Phone",icon:"iphone",load:fallback,
+                           preferredAFC:{ try AFCReader(matching:selected).scan(progress:$0) })
+        func wait() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while model.scanning || model.testing || model.running {
+                precondition(ContinuousClock.now < deadline,"Device scan did not settle")
+                try await Task.sleep(for:.milliseconds(10))
+            }
+        }
+        model.select(phone)
+        try await wait()
+        precondition(model.transport == .afc && model.catalog.sourceID?.hasPrefix("afc:") == true)
+        let destination = work.appending(path:"AFCDestination")
+        try FileManager.default.createDirectory(at:destination,withIntermediateDirectories:false)
+        model.setDestination(destination)
+        try await wait()
+        precondition(model.total == 1 && model.speeds.read?.rate != nil && model.canStart)
+        model.run()
+        try await wait()
+        precondition(model.done == 1 && model.failed == 0 && model.copied == 1)
+        let files = try Catalog.disk(destination)
+        guard let first = files.items.first, case let .file(saved) = first.input else { fatalError("No AFC copy") }
+        let data = try Data(contentsOf:saved)
+        precondition(first.name == "IMG_0001.JPG" && data == Data("test".utf8))
+        model.select(phone,usePTP:true)
+        try await wait()
+        precondition(model.transport == .ptp && model.catalog.sourceID == "camera:ptp")
+        model.sourceNotice(.locked)
+        model.sourceNotice(.reading)
+        precondition(model.transport == .ptp)
+        var locked = true
+        let original = phone.preferredAFC!
+        phone.preferredAFC = { progress in
+            if locked { throw Problem("Locked") }
+            return try original(progress)
+        }
+        model.select(phone)
+        try await wait()
+        precondition(model.transport == .ptp)
+        model.sourceNotice(.locked)
+        locked = false
+        model.sourceNotice(.reading)
+        try await wait()
+        precondition(model.transport == .afc)
+        let denied = Media(id:0,name:"denied.jpg",kind:.photo,bytes:1,date:nil,
+                           input:.custom { _,_ in fatalError() },readSample:{ _ in throw Problem("Denied") })
+        let unsupported: [AFCScan.Loader] = [
+            { _ in throw Problem("Locked") }, { _ in Catalog() },
+            { _ in Catalog(sourceID:"afc:denied",items:[denied]) }
+        ]
+        for attempt in unsupported {
+            phone.preferredAFC = attempt
+            model.select(phone)
+            try await wait()
+            precondition(model.transport == .ptp && model.catalog.sourceID == "camera:ptp")
+        }
+        let start = ContinuousClock.now
+        do {
+            _ = try await AFCScan.catalog(timeout:.milliseconds(50)) { _ in
+                Thread.sleep(forTimeInterval:0.5)
+                return Catalog()
+            }
+            fatalError("Stalled probe accepted")
+        } catch is Problem {}
+        precondition(ContinuousClock.now - start < .milliseconds(450))
+        phone.preferredAFC = { _ in Thread.sleep(forTimeInterval:0.2); return Catalog() }
+        model.select(phone)
+        model.deviceLost(phone.id)
+        try await Task.sleep(for:.milliseconds(300))
+        precondition(model.source == nil && model.transport == nil && model.sourceState == .disconnected)
+        print("Exact USB matching, AFC discovery, read-only backup, PTP override, failed probe and disconnect passed")
     }
 }

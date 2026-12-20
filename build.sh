@@ -16,7 +16,9 @@ for n in 16 32 128 256 512; do
   sips -z "$((2*n))" "$((2*n))" Assets/Icon.png --out "$icons/icon_${n}x${n}@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
-swiftc -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -O Sources/*.swift -o "$app/Contents/MacOS/iPhonePhotosBackup"
+source Scripts/AFC/compiler.sh
+swiftc "${afc_flags[@]}" -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 -O Sources/*.swift -o "$app/Contents/MacOS/iPhonePhotosBackup"
+brew ruby Scripts/AFC/bundle.rb -- "$app" "$prefix/lib/libimobiledevice-1.0.dylib" "$(brew --prefix)"
 codesign -s - --force "$app"
 codesign --verify --strict --deep "$app"
 rm -rf "dist/$name.app"

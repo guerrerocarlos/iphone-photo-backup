@@ -2,12 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p .build
-prefix=${AFC_PREFIX:-$(brew --prefix libimobiledevice)}
-plist=${PLIST_PREFIX:-$(brew --prefix libplist)}
+source Scripts/AFC/compiler.sh
 compile() {
   swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
-    -I "$prefix/include" -I "$plist/include" -L "$prefix/lib" -limobiledevice-1.0 \
-    -import-objc-header Scripts/AFC/Bridge.h Scripts/AFC/Reader.swift "$@"
+    -D AFC_DEVELOPMENT "${afc_flags[@]}" "$@"
 }
 if [[ ${1:-} != --app ]]; then
   compile Sources/{Backup,CaptureDay,Media,Resume,SpeedCheck,Transfer,TransferMeter}.swift \

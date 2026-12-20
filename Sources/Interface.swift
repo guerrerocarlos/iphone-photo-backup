@@ -29,11 +29,20 @@ struct Interface: View {
                 Image(systemName:device.icon).frame(width:20).font(.system(size:17,weight:.medium))
                 Text(device.name).lineLimit(1).font(.system(size:13,weight:.medium))
                 Spacer()
-                if selected { Image(systemName:"checkmark").font(.caption.bold()) }
+                if selected, let transport = model.transport {
+                    Text(transport.rawValue).font(.caption.bold())
+                        .help(transport == .afc ? "Apple File Conduit over USB" : "Image Capture")
+                } else if selected { Image(systemName:"checkmark").font(.caption.bold()) }
             }.padding(.horizontal,10).frame(height:42).contentShape(Rectangle())
                 .foregroundStyle(selected ? Color.white : Color.primary)
                 .background(selected ? ink : Color.clear,in:RoundedRectangle(cornerRadius:9))
         }.buttonStyle(.plain).disabled(model.running && !selected).help(device.url?.path ?? device.name)
+        .contextMenu {
+            if device.preferredAFC != nil {
+                Button("Use Image Capture (PTP)") { model.select(device,usePTP:true) }
+                    .disabled(model.running)
+            }
+        }
     }
 
     var sidebar: some View {
