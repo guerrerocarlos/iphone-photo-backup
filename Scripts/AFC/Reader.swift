@@ -112,14 +112,17 @@ final class AFCReader {
     }
 
     private func copy(_ path: String, expected: Stamp, to file: URL, transfer: Transfer) throws {
+        var digest: String?
         try withFile(path,expected:expected) { handle in
             var remaining = expected.size
-            try transfer.stream(to:file,idleLimit:.seconds(Backup.startTimeoutSeconds),read:{
+            digest = try transfer.stageStream(to:file,idleLimit:.seconds(Backup.startTimeoutSeconds),read:{
                 try chunk(handle,remaining:&remaining)
             },validate:{
                 guard remaining == 0, try stamp(path) == expected else { throw Problem("Incomplete or changed AFC file.") }
             })
         }
+        // withFile closes the AFC handle and releases the connection lock.
+        if let digest { transfer.finish(.success(digest)) }
     }
 
     func scan() throws -> Catalog {

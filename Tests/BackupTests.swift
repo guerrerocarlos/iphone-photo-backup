@@ -1015,6 +1015,28 @@ extension Tests {
             _ = try await dest.copy(slow,timeout:.seconds(1)) { _,_ in }
             fatalError("Accepted stalled stream")
         } catch { precondition(error.localizedDescription.contains("stalled")) }
+        let connection = NSLock()
+        var queue = Catalog()
+        for id in 0..<3 {
+            queue.add(Media(id:id,name:"serial-\(id).JPG",kind:.photo,bytes:1,date:nil,input:.custom { file,transfer in
+                guard connection.try() else { throw BackupInterruption("Previous handle still closing") }
+                var chunks = [Data([UInt8(id)])].makeIterator()
+                let digest = try transfer.stageStream(to:file,idleLimit:.seconds(1),read:{ chunks.next() },validate:{})
+                Thread.sleep(forTimeInterval:0.08)
+                connection.unlock()
+                if let digest { transfer.finish(.success(digest)) }
+            }))
+        }
+        var completed = 0
+        try await Backup(catalog:queue,destination:dest) { event in
+            if case .finished = event {
+                precondition(connection.try())
+                connection.unlock()
+                completed += 1
+            }
+        }.run()
+        precondition(completed == 3)
+        print("Next request waits for previous stream to close")
         print("Content reuse across names and dates, changed copy, free space guard and stream idle timeout passed")
     }
 }

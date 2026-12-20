@@ -215,11 +215,19 @@ final class Transfer: @unchecked Sendable {
     // The caller owns the read-only source. Each chunk counts once, even
     // when the destination is visible to the progress sampler.
     func stream(to target: URL, idleLimit: Duration? = nil, read: () throws -> Data?, validate: () throws -> Void = {}) throws {
+        let digest = try stageStream(to:target,idleLimit:idleLimit,read:read,validate:validate)
+        if let digest { finish(.success(digest)) }
+    }
+
+    // For a shared transport, the caller must close and release the source
+    // before signaling completion. The next transfer can start immediately.
+    func stageStream(to target: URL, idleLimit: Duration?, read: () throws -> Data?,
+                     validate: () throws -> Void) throws -> String? {
         guard lock.withLock({
             streaming = true
             if let idleLimit { stallTimeout = idleLimit }
             return !done
-        }) else { return }
+        }) else { return nil }
         guard FileManager.default.createFile(atPath:target.path,contents:nil) else { throw Problem("Cannot open file.") }
         let output = try FileHandle(forWritingTo: target)
         defer { try? output.close() }
@@ -230,18 +238,18 @@ final class Transfer: @unchecked Sendable {
                 guard !done else { return false }
                 observe(read:received + count,written:current)
                 return true
-            }) else { return }
+            }) else { return nil }
             try output.write(contentsOf: bytes)
             lock.withLock {
                 if !done { observe(read:received,written:current + count) }
             }
             hash.update(data:bytes)
         }
-        guard !finished else { return }
+        guard !finished else { return nil }
         try validate()
         try output.synchronize()
         try output.close()
-        finish(.success(hash.finalize().hex))
+        return hash.finalize().hex
     }
 
     func finish(_ result: Result<String?,Error>, cancel: Bool = false) {
