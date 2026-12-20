@@ -98,4 +98,10 @@ open "dist/iPhone Photos Backup.app"
 
 The test suite uses temporary folders and simulated device callbacks. For a hardware check, use a trusted phone with a known photo and video, interrupt a transfer, rerun into the same folder and verify the saved files. Run `Scripts/preview.sh` to render the interface with example data.
 
-For a release, update `VERSION`, run the tests and build with `--dmg`. Attach the versioned ARM64 tarball, DMG, DMG checksum and `SHA256SUMS.txt` from `dist/` to the matching GitHub release tagged `v<VERSION>`. The shared tap checks the archive and checksum manifest before updating its formula.
+For a release, update `VERSION`, run the tests and build with `--dmg`. Attach the versioned ARM64 tarball, DMG, DMG checksum and `SHA256SUMS.txt` from `dist/` to the matching GitHub release tagged `v<VERSION>`. As soon as the release and its assets are public, start the shared tap update. It verifies the archive and checksum manifest and tests installation on macOS before updating the formula.
+
+```sh
+gh workflow run releases.yml --repo guerrerocarlos/homebrew-tap -f project=iphone-photo-backup
+```
+
+Wait for the [tap workflow](https://github.com/guerrerocarlos/homebrew-tap/actions/workflows/releases.yml) to succeed. Before marking any release complete, confirm the version in [Formula/iphone-photo-backup.rb](https://github.com/guerrerocarlos/homebrew-tap/blob/main/Formula/iphone-photo-backup.rb) matches the latest stable GitHub release. If the update fails, fix the cause and rerun it.
