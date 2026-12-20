@@ -652,17 +652,18 @@ extension Tests {
         lock.withLock { blocked = nil }
 
         let third = phone([5,4,3,2,1,0])
-        third.setDestination(target)
-        try await wait { !third.testing }
-        precondition(third.recovered && third.done == 5)
-        third.run()
+        let wrongPhone = phone([5,4,3,2,1,0])
+        wrongPhone.catalog.sourceID = "camera:different"
+        await wrongPhone.resumeSavedCameraBackup(in:target)
+        precondition(!wrongPhone.attempted && !wrongPhone.running)
+        await third.resumeSavedCameraBackup(in:target)
+        precondition(third.phase == .resuming && third.done == 5)
         try await wait { !third.running }
         precondition(third.done == 6 && third.copied == 6 && third.issues.isEmpty && third.rows.count == 1)
         precondition(lock.withLock { attempts == [0,1,2,3,3,4,5,1,1] })
         let again = phone([0,1,2,3,4,5])
-        again.setDestination(target)
-        try await wait { !again.testing }
-        precondition(!again.recovered && again.done == 0)
+        await again.resumeSavedCameraBackup(in:target)
+        precondition(!again.attempted && !again.recovered && again.done == 0)
         print("Restart, reordering, destination change, added photos, disconnection during retry and exact resumed queue passed")
 
         // A folder scan can change order. Only unchanged source/target pairs qualify.

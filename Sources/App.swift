@@ -11,6 +11,7 @@ import SwiftUI
                 model.start()
                 if let shortcut { Task.detached { try? shortcut.install(automatic:true) } }
             }
+                .task { await model.resumeCameraIfRequested() }
                 .task { await releases.monitor() }
                 .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in
                     model.stop()

@@ -87,6 +87,44 @@ struct Activity: Identifiable {
         devices.start()
     }
 
+    // Consume the launch request once. A normal launch or a selection made
+    // while the camera is being discovered must never start a backup.
+    private var checkedLaunch = false
+    func resumeCameraIfRequested() async {
+        guard !checkedLaunch else { return }
+        checkedLaunch = true
+        let args = CommandLine.arguments
+        guard let flag = args.firstIndex(of:"--resume-camera-backup"),
+              let path = args.dropFirst(flag + 1).first, path.hasPrefix("/") else { return }
+        let destination = URL(fileURLWithPath:path,isDirectory:true)
+        let deadline = ContinuousClock.now + .seconds(30)
+        while devices.cameras.isEmpty && ContinuousClock.now < deadline {
+            guard source == nil, output == nil else { return }
+            do { try await Task.sleep(for:.milliseconds(200)) } catch { return }
+        }
+        guard !Task.isCancelled, source == nil, output == nil,
+              devices.cameras.count == 1, let device = devices.cameras.first else { return }
+        select(device)
+        let limit = ContinuousClock.now + .seconds(180)
+        while scanning || sourceState == .locked {
+            guard source?.id == device.id, output == nil, ContinuousClock.now < limit else { return }
+            do { try await Task.sleep(for:.milliseconds(200)) } catch { return }
+        }
+        guard source?.id == device.id, output == nil, !attempted else { return }
+        await resumeSavedCameraBackup(in:destination)
+    }
+
+    func resumeSavedCameraBackup(in destination: URL) async {
+        guard !Task.isCancelled, catalog.sourceID?.hasPrefix("camera:") == true,
+              total > 0, !attempted, output == nil else { return }
+        let token = generation
+        setDestination(destination)
+        await speedJob?.value
+        guard !Task.isCancelled, token == generation, recovered, canStart,
+              output == destination.resolvingSymlinksInPath() else { return }
+        run()
+    }
+
     func deviceLost(_ key: String) {
         func affected(_ url: URL?) -> Bool {
             guard let path = url?.path else { return false }

@@ -77,6 +77,14 @@ The app stores progress for unfinished backups in `~/Library/Application Support
 
 After completion, **Back Up Again** does a full comparison. Use it if you want to recheck file contents, including changes that file size, timestamps and file identity cannot detect.
 
+To resume from Terminal, quit the app, connect just the original camera or iPhone, unlock it and specify the existing backup folder with an absolute path.
+
+```sh
+iphone-photo-backup --args --resume-camera-backup "/Volumes/Backup/Photos"
+```
+
+The app scans the camera and checks the destination. It starts copying only if it finds matching unfinished progress and completes the usual checks. Normal launches still wait for you to click **Resume Backup**.
+
 ## Verification and retries
 
 - If **no data arrives in the first 3 seconds** of a transfer, the app sets the file aside and moves on. Once data starts arriving, there is no limit on total transfer time. The app still skips a started transfer if it makes no further progress for 60 seconds.
