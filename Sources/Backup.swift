@@ -52,6 +52,24 @@ struct BackupInterruption: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+/// Staging failures may surface as a Cocoa write error, a POSIX error or
+/// a generic camera error. In the last case recheck the destination itself.
+struct DestinationFull: LocalizedError {
+    var errorDescription: String? { "Free space on the backup drive, then resume the backup." }
+
+    static func matches(_ error: Error) -> Bool {
+        if error is DestinationFull { return true }
+        var cause = error as NSError
+        for _ in 0..<8 {
+            if cause.domain == NSPOSIXErrorDomain && cause.code == Int(ENOSPC) { return true }
+            if cause.domain == NSCocoaErrorDomain && cause.code == NSFileWriteOutOfSpaceError { return true }
+            guard let next = cause.userInfo[NSUnderlyingErrorKey] as? NSError else { break }
+            cause = next
+        }
+        return false
+    }
+}
+
 /// Reserve names atomically without overwriting existing files.
 /// All media writes take place inside a private scratch directory.
 actor Destination {
@@ -107,13 +125,15 @@ actor Destination {
 
     nonisolated func check() throws { try validated.check() }
 
-    private nonisolated func checkSpace(for size: Int64) throws {
-        guard reserveBytes > 0 else { return }
+    nonisolated func checkSpace(for size: Int64) throws {
         var stats = statfs()
-        guard statfs(root.path,&stats) == 0,
-              Int64(stats.f_bavail) * Int64(stats.f_bsize) - reserveBytes >= size else {
-            throw BackupInterruption("Check free space on the backup drive before resuming.")
+        guard statfs(root.path,&stats) == 0 else {
+            throw BackupInterruption("Cannot check available space on the backup drive.")
         }
+        // A zero reserve still requires room for the file. Cameras can
+        // report an unknown size, so even those files need a writable block.
+        let free = Int64(stats.f_bavail) * Int64(stats.f_bsize)
+        guard free - reserveBytes >= max(1,size) else { throw DestinationFull() }
     }
 
     func writeFailureReport(_ failures: [String]) throws -> URL {
@@ -370,6 +390,9 @@ actor Backup {
                 // Stopping or losing the destination doesn't consume an attempt.
                 try Task.checkCancellation()
                 try destination.check()
+                // Never exhaust the queue or remove its checkpoint on a full disk.
+                if DestinationFull.matches(error) { throw DestinationFull() }
+                try destination.checkSpace(for:item.bytes)
                 let final = pass == Self.retryCount
                 let reason = error.localizedDescription
                 if final { failures.append(item.failureDescription(reason)) }
@@ -384,6 +407,7 @@ actor Backup {
                 let url = try await destination.writeFailureReport(failures)
                 await emit(.failureReport(.success(url)))
             } catch {
+                if DestinationFull.matches(error) { throw DestinationFull() }
                 await emit(.failureReport(.failure(error)))
             }
         }

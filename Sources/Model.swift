@@ -38,6 +38,7 @@ struct Activity: Identifiable {
     }
     var stopping: Bool { phase == .stopping }
     var paused: Bool { phase == .stopped }
+    private(set) var needsSpace = false
     var attempted: Bool { phase != .idle }
     private var session: Backup?
     private var plan: ResumePlan?
@@ -267,6 +268,7 @@ struct Activity: Identifiable {
     }
 
     private func reset() {
+        needsSpace = false
         session = nil; plan = nil; phase = .idle
         active = nil; recent = []; issues = catalog.issues
         failureReport = nil; retryPass = 0
@@ -419,6 +421,7 @@ struct Activity: Identifiable {
         let prepared = plan
         let resuming = paused
         if !resuming { reset() }
+        needsSpace = false
         phase = resuming ? .resuming : .preparing
         activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiated,.idleSystemSleepDisabled],reason:"Backing up photos and videos")
         let snapshot = catalog
@@ -467,9 +470,10 @@ struct Activity: Identifiable {
                 session = nil
                 phase = .complete
             } catch {
-                phase = Task.isCancelled && self.source != nil && self.output != nil ? .stopped : .interrupted
+                needsSpace = error is DestinationFull && !Task.isCancelled && session != nil
+                phase = (Task.isCancelled || needsSpace) && self.source != nil && self.output != nil ? .stopped : .interrupted
                 if !paused { session = nil }
-                if !Task.isCancelled { issues.append(error.localizedDescription); showIssues = true }
+                if !Task.isCancelled && !needsSpace { issues.append(error.localizedDescription); showIssues = true }
             }
         }
     }

@@ -23,6 +23,7 @@ import UniformTypeIdentifiers
         try await verifyCameraCancellation(work)
         try await verifyChunkReader(work)
         try await verifyMigration(work)
+        try await verifyFullDestination(work)
         try await verifyAFCSelection(work)
         verifyLiveRates()
         try Data([1,2]).write(to:root.appendingPathComponent("IMG_01.HEIC"))
@@ -1002,7 +1003,7 @@ extension Tests {
         do {
             try await Backup(catalog:catalog,destination:full) { _ in }.run()
             fatalError("Ignored free space reserve")
-        } catch is BackupInterruption {}
+        } catch is DestinationFull {}
         precondition(reads == 2)
         let slow = Media(id:1,name:"slow.JPG",kind:.photo,bytes:2,date:nil,input:.custom { file,transfer in
             var first = true
@@ -1122,5 +1123,61 @@ extension Tests {
         try await Task.sleep(for:.milliseconds(300))
         precondition(model.source == nil && model.transport == nil && model.sourceState == .disconnected)
         print("Exact USB matching, AFC discovery, read-only backup, PTP override, failed probe and disconnect passed")
+    }
+}
+
+extension Tests {
+    @MainActor static func verifyFullDestination(_ work: URL) async throws {
+        let target = work.appending(path:"OutOfSpace")
+        let state = work.appending(path:"OutOfSpaceState")
+        try FileManager.default.createDirectory(at:target,withIntermediateDirectories:false)
+        let destination = try Destination(target,source:nil,receiptRoot:state)
+        // Standard camera destinations don't use an extra reserve.
+        do {
+            try destination.checkSpace(for:Int64.max)
+            fatalError("Staged a file larger than the drive")
+        } catch is DestinationFull {}
+        precondition(DestinationFull.matches(CocoaError(.fileWriteOutOfSpace)))
+        precondition(!DestinationFull.matches(POSIXError(.EIO)))
+
+        let model = Model(stateRoot:state)
+        model.source = Device(id:"usb",name:"Phone",icon:"iphone")
+        model.output = target
+        model.speeds = SpeedReport(read:.unavailable,write:.unavailable)
+        model.catalog = Catalog(sourceID:"camera:space-test")
+        let lock = NSLock()
+        var attempts = [Int]()
+        for id in 0..<3 {
+            model.catalog.add(Media(id:id,name:"Space-\(id).JPG",kind:.photo,bytes:1,date:nil,input:.custom { file,transfer in
+                let attempt = lock.withLock {
+                    attempts.append(id)
+                    return attempts.filter { $0 == id }.count
+                }
+                try Data([UInt8(id)]).write(to:file)
+                if id==1 && attempt==1 {
+                    throw NSError(domain:"camera",code:1,userInfo:[NSUnderlyingErrorKey:POSIXError(.ENOSPC)])
+                }
+                transfer.finish(.success(nil))
+            },resumeKey:"space-\(id)"))
+        }
+        func run() async throws {
+            model.run()
+            let deadline = ContinuousClock.now + .seconds(5)
+            while model.running {
+                precondition(ContinuousClock.now < deadline)
+                try await Task.sleep(for:.milliseconds(10))
+            }
+        }
+        try await run()
+        precondition(model.paused && model.needsSpace && model.done==1 && model.failed==0)
+        precondition(model.status == "Paused for disk space" && model.canStart && attempts == [0,1])
+        let restored = try ResumePlan.load(model.catalog,folder:destination.validated,state:state)!
+        precondition(restored.copied==1 && restored.queues[0].map(\.id)==[1,2] && restored.issues.isEmpty)
+        let names = try FileManager.default.contentsOfDirectory(atPath:target.path)
+        precondition(!names.contains { $0.hasPrefix(".ipb-") })
+        try await run()
+        precondition(model.phase == .complete && !model.needsSpace && model.done==3 && model.issues.isEmpty)
+        precondition(attempts == [0,1,1,2])
+        print("Full destination pauses without consuming retries. Resume keeps the same file and checkpoint.")
     }
 }

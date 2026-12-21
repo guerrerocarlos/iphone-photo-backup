@@ -75,6 +75,10 @@ extension Model {
             return .init("Check the destination", "exclamationmark.triangle", "Check the backup folder",
                          "See Drive Speed for details. Choose a writable folder outside the source, then test again.")
         }
+        if paused && needsSpace {
+            return .init("Paused for disk space", "externaldrive.badge.exclamationmark", "Free space on the backup drive",
+                         "Your progress is saved. Free space on this drive, then click Resume Backup. You can also choose another destination.")
+        }
         if recovered {
             return .init("Saved progress found", "play.circle", "Continue your backup",
                          "Click Resume Backup to continue with the remaining files. An interrupted file starts over.")

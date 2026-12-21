@@ -79,6 +79,8 @@ Click **Stop** beside the progress bar to cancel the current transfer. The app d
 
 Click **Resume Backup** with the same source and destination still selected to continue from the interrupted file. That file starts over. Completed files stay counted and the live speed average starts fresh.
 
+If **Paused for disk space** appears, free space on the backup drive and click **Resume Backup**. The current file keeps its place and retry count. Choosing another destination starts a separate backup.
+
 After a refresh, disconnect or app restart, select the same source and backup folder on this Mac. When **Saved progress found** appears, check the count and **Up next** filename, then click **Resume Backup**. The app restores the original queue order, copied and matched counts, and pending retries. It includes new files it finds on the source.
 
 The app stores progress for unfinished backups in `~/Library/Application Support/iPhone Photos Backup/Resume/`. Restoring requires a fresh source listing and a quick metadata check of saved copies. It skips unchanged files without reading their contents. Missing or changed copies and items without a reliable unique identity go through normal verification. For an interrupted backup started before 1.0.7 or without saved progress, start again with the same destination to check existing files.
